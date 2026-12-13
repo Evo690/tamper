@@ -1,0 +1,14 @@
+{
+  "name": "tamper-tests",
+  "version": "1.0.0",
+  "description": "End-to-end tests for the NTSC userscripts (jsdom + mock portal)",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "test": "node run-tests.mjs"
+  },
+  "dependencies": {
+    "jsdom": "^31.2.0"
+  }
+}
