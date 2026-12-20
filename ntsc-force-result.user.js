@@ -1855,7 +1855,7 @@
       '<div class="ntsc-fr-lb-divider"></div>' +
       '<label>Combine leaderboards <span>Enter 2–4 IDs, separated by commas or new lines.</span><textarea id="ntsc-fr-lb-ids" rows="3" placeholder="ID for batch A&#10;ID for batch B&#10;ID for batch C&#10;ID for batch S"></textarea></label>' +
       '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-lb-combine">Fetch &amp; combine</button>' +
-      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata and adjusted through its last returned rank; rows below that S score cutoff remain unranked rather than guessed.</p>' +
+      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata; True Rank keeps each source rank as its base and adds the known students from the other system who scored higher. Adjustments stop after the last S rank returned.</p>' +
       '</div></section>';
   }
 
@@ -1909,17 +1909,10 @@
     const sGroups = groups.filter((group) => group.isSBatch);
     const singleSGroup = sGroups.length === 1 ? sGroups[0] : null;
     let sLastKnownRank = null;
-    let sCoverageScore = null;
     if (singleSGroup) {
       const sRanks = singleSGroup.rows.map((row) => numberValue(row && (row.ranks != null ? row.ranks : row.rank)))
         .filter((rank) => rank != null);
-      if (sRanks.length) {
-        sLastKnownRank = Math.max.apply(null, sRanks);
-        const lastRows = singleSGroup.rows.filter((row) =>
-          numberValue(row && (row.ranks != null ? row.ranks : row.rank)) === sLastKnownRank);
-        const boundaryScores = lastRows.map((row) => numberValue(row && row.totalMarks)).filter((score) => score != null);
-        if (boundaryScores.length) sCoverageScore = Math.min.apply(null, boundaryScores);
-      }
+      if (sRanks.length) sLastKnownRank = Math.max.apply(null, sRanks);
     }
 
     const byStudent = new Map();
@@ -1961,12 +1954,12 @@
         return;
       }
       if (singleSGroup === null || item.localRankNumber == null || item.total == null ||
-          sLastKnownRank == null || sCoverageScore == null || item.total < sCoverageScore) {
+          sLastKnownRank == null || item.localRankNumber > sLastKnownRank) {
         item.trueRank = '—';
         return;
       }
-      // ABC already share a combined rank; S ranks are local. Shift each side
-      // only by higher-scoring fetched candidates from the other rank system.
+      // Keep the source rank as the base. Add one for each known student from
+      // the other ranking system who scored higher; never renumber the rows.
       const otherBatchAhead = rows.filter((other) => other.isSBatch !== item.isSBatch &&
         other.total != null && other.total > item.total).length;
       item.trueRank = item.localRankNumber + otherBatchAhead;
@@ -1978,7 +1971,7 @@
   function downloadCombinedReport(rows) {
     const hasOneSBatch = rows.sBatchCount === 1;
     const rankNote = hasOneSBatch
-      ? 'ABC/S ranks are adjusted through S last known rank; below its score cutoff, —.'
+      ? 'Source ranks are the base, shifted by higher-scoring rows from the other group through the last S rank.'
       : 'S not detected; source ranks shown without cross-batch adjustment.';
     const Pdf = (typeof jspdf !== 'undefined' && jspdf.jsPDF) ||
       (typeof jsPDF !== 'undefined' && jsPDF);
@@ -2094,7 +2087,7 @@
       const body = rows.map((item) => '<tr><td><b>' + esc(item.trueRank) + '</b></td><td class="ntsc-fr-lb-name">' + esc(item.name) +
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       const rankNote = hasOneSBatch
-        ? 'A/B/C ranks are already combined by the site; S ranks are local. Through the last S rank returned, each is offset by higher-scoring rows from the other rank system. Rows below the last known S score show — because later S students could change their placement.'
+        ? 'A/B/C ranks are already combined by the site; S ranks are local. Each True Rank uses its source rank as the base, then adds known higher-scoring students from the other group. Adjustments are shown only through the largest S rank returned; later ABC rank positions show —.'
         : 'The S batch could not be identified from the returned batch metadata, so no ranks were adjusted. True Rank shows the source-reported rank; confirm the API response contains batch/shift labels to enable S adjustment.';
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
