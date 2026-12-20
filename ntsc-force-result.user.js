@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.5.0
-// @description  Unlocks the Exam Hall "Result" button when NTSC leaves it disabled (result published but flag not updated / exam-hall glitch), forces the Leader Board tab on results that hide it, and kills the full-screen "Special Announcement" home page pop-up. Adds an optional Login Vault (OFF by default): save several accounts/profiles, auto-open the login page and fill them in. One settings screen: click the badge, press Alt+N, type s.ntsc, or open /#ntsc-settings.
+// @version      1.6.0
+// @description  Adds Exam Hall result tools, leaderboard lookup by exam ID, combined cross-batch leaderboards with true ranks and PDF export, the home-page pop-up blocker, and an optional Login Vault. One settings screen: click the badge, press Alt+N, type s.ntsc, or open /#ntsc-settings.
 // @author       arena
 // @license      MIT
 // @icon         https://ntsc.narayanatalent.com/favicon.ico
@@ -957,11 +957,34 @@
    * ==================================================================== */
   let lbPill = null;
   let lbBusy = false;
+  let analysisIdNote = null;
+
+  function resultAnalysisContainer() {
+    const root = document.querySelector('.result-analysis, .content.result-analysis');
+    if (root) return root;
+    const table = document.querySelector('.score-card-table');
+    return table ? table.parentElement : null;
+  }
 
   function resultViewMounted() {
-    return !!(document.querySelector('.result-analysis') ||
-              document.querySelector('.content.result-analysis') ||
-              document.querySelector('.score-card-table'));
+    return !!resultAnalysisContainer();
+  }
+
+  /** Add a small source-ID note to the site's own result-analysis view. */
+  function syncAnalysisIdNote() {
+    const target = resultAnalysisContainer();
+    if (!target || LAST_ANALYSIS.testPaperId == null) {
+      if (analysisIdNote && analysisIdNote.parentNode) analysisIdNote.parentNode.removeChild(analysisIdNote);
+      analysisIdNote = null;
+      return;
+    }
+
+    if (!analysisIdNote) {
+      analysisIdNote = document.createElement('div');
+      analysisIdNote.className = 'ntsc-fr-analysis-id-note';
+    }
+    analysisIdNote.textContent = 'Leaderboard exam ID used: ' + String(LAST_ANALYSIS.testPaperId);
+    if (analysisIdNote.parentNode !== target) target.insertBefore(analysisIdNote, target.firstChild);
   }
 
   function nativeLeaderboardTab() {
@@ -1000,71 +1023,387 @@
     document.body.appendChild(lbPill);
   }
 
-  function renderLeaderboard(rows, subjects) {
-    const yourId = LAST_ANALYSIS.examId;
+  function leaderboardScore(value) {
+    if (value == null || String(value).trim() === '') return null;
+    const n = Number(String(value).replace(/,/g, '').trim());
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function displayLeaderboardNumber(value) {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
+    return Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+
+  function leaderboardSubjectNames(rows, subjects) {
+    const names = [];
+    const seen = new Set();
+    const add = (name) => {
+      const label = String(name == null ? '' : name).trim();
+      const key = norm(label);
+      if (label && key && !seen.has(key)) { seen.add(key); names.push(label); }
+    };
+    if (Array.isArray(subjects)) subjects.forEach(add);
+    if (!names.length) {
+      (rows || []).forEach((row) => {
+        const perf = row && Array.isArray(row.subjectPerformance) ? row.subjectPerformance : [];
+        perf.forEach((item) => { if (item) add(item.subjectName); });
+      });
+    }
+    return names;
+  }
+
+  function leaderboardSubjectScore(row, subjectName, subjectIndex, positionalFallback) {
+    const perf = row && Array.isArray(row.subjectPerformance) ? row.subjectPerformance : [];
+    const match = perf.find((item) => item && norm(item.subjectName) === norm(subjectName));
+    const indexed = perf[subjectIndex];
+    const hasNamedSubjects = perf.some((item) => item && item.subjectName);
+    const item = match || (indexed && (positionalFallback || !hasNamedSubjects) ? indexed : null);
+    return item && item.totalMarks != null ? item.totalMarks : '—';
+  }
+
+  function siteRankText(row) {
+    const ranks = row && Array.isArray(row.__siteRanks) ? row.__siteRanks : [];
+    if (ranks.length) {
+      return ranks.map((item) => String(item.id) + ': ' + (item.rank == null || item.rank === '' ? '—' : String(item.rank))).join(' · ');
+    }
+    return row && row.ranks != null ? String(row.ranks) : '—';
+  }
+
+  function leaderboardStats(rows) {
+    const scores = (rows || []).map((row) => leaderboardScore(row && row.totalMarks)).filter((score) => score != null).sort((a, b) => a - b);
+    if (!scores.length) return { average: null, median: null, highest: null, lowest: null };
+    const mid = Math.floor(scores.length / 2);
+    const median = scores.length % 2 ? scores[mid] : (scores[mid - 1] + scores[mid]) / 2;
+    return {
+      average: scores.reduce((sum, score) => sum + score, 0) / scores.length,
+      median: median,
+      highest: scores[scores.length - 1],
+      lowest: scores[0]
+    };
+  }
+
+  function leaderboardSummaryHTML(rows, sourceCount) {
+    const stats = leaderboardStats(rows);
+    const cards = [
+      ['Students', String(rows.length)],
+      ['Leaderboards', String(sourceCount)],
+      ['Average marks', displayLeaderboardNumber(stats.average)],
+      ['Median marks', displayLeaderboardNumber(stats.median)],
+      ['Top score', displayLeaderboardNumber(stats.highest)],
+      ['Lowest score', displayLeaderboardNumber(stats.lowest)]
+    ];
+    return '<div class="ntsc-fr-kpis ntsc-fr-lb-stats">' + cards.map((card) =>
+      '<div class="ntsc-fr-kpi"><span>' + esc(card[0]) + '</span><b>' + esc(card[1]) + '</b></div>'
+    ).join('') + '</div>';
+  }
+
+  function renderLeaderboard(rows, subjects, meta) {
+    meta = meta || {};
+    const ids = Array.isArray(meta.ids) ? meta.ids.map(String) : [];
+    const combined = meta.kind === 'combined';
+    const names = leaderboardSubjectNames(rows, subjects);
+    const isCurrentBoard = meta.kind === 'current' ||
+      (meta.currentPaperId != null && ids.some((id) => String(id) === String(meta.currentPaperId)));
+    const yourId = isCurrentBoard ? meta.currentExamId : null;
     let youIndex = -1;
     if (yourId != null) {
       const hits = rows.filter((r) => String(r.examId) === String(yourId));
       if (hits.length === 1) youIndex = rows.indexOf(hits[0]);
     }
 
-    // column headers: prefer subject names from the analysis, else from row data
-    let names = subjects && subjects.length ? subjects.slice() : [];
-    if (!names.length) {
-      const first = rows.find((r) => Array.isArray(r.subjectPerformance) && r.subjectPerformance.length);
-      if (first) names = first.subjectPerformance.map((x) => (x && x.subjectName) || '');
-    }
-
     const head = '<tr><th>#</th><th>Student</th>' +
-      names.map((n) => '<th>' + esc(n) + '</th>').join('') +
-      '<th>Total</th><th>Rank</th></tr>';
+      names.map((name) => '<th>' + esc(name) + '</th>').join('') +
+      '<th>Total</th>' + (combined
+        ? '<th>Site rank(s)</th><th>True rank</th><th>Source ID(s)</th>'
+        : '<th>Rank</th>') + '</tr>';
 
-    const body = rows.map((r, i) => {
-      const perf = Array.isArray(r.subjectPerformance) ? r.subjectPerformance : [];
-      const cells = names.map((_, si) => {
-        const p = perf[si];
-        const v = p && p.totalMarks != null ? p.totalMarks : '—';
-        return '<td>' + esc(v) + '</td>';
-      }).join('');
+    const body = rows.map((row, i) => {
+      const cells = names.map((name, si) => '<td>' + esc(leaderboardSubjectScore(row, name, si, Array.isArray(subjects) && subjects.length > 0)) + '</td>').join('');
       const you = i === youIndex;
+      const rankCells = combined
+        ? '<td class="ntsc-fr-lb-ranks">' + esc(siteRankText(row)) + '</td>' +
+          '<td><b>' + esc(row.__trueRank != null ? row.__trueRank : '—') + '</b></td>' +
+          '<td class="ntsc-fr-lb-sources">' + esc((row.__sourceIds || []).join(', ') || '—') + '</td>'
+        : '<td>' + esc(row.ranks != null ? row.ranks : '—') + '</td>';
       return '<tr class="' + (you ? 'ntsc-fr-you' : '') + '">' +
         '<td>' + (i + 1) + '</td>' +
-        '<td class="ntsc-fr-lb-name">' + esc(r.studentName || ('Student ' + (i + 1))) + (you ? ' <span class="ntsc-fr-you-tag">you</span>' : '') + '</td>' +
+        '<td class="ntsc-fr-lb-name">' + esc(row.studentName || ('Student ' + (i + 1))) + (you ? ' <span class="ntsc-fr-you-tag">you</span>' : '') + '</td>' +
         cells +
-        '<td><b>' + esc(r.totalMarks != null ? r.totalMarks : '—') + '</b></td>' +
-        '<td>' + esc(r.ranks != null ? r.ranks : '—') + '</td>' +
+        '<td><b>' + esc(row.totalMarks != null ? row.totalMarks : '—') + '</b></td>' +
+        rankCells +
         '</tr>';
     }).join('');
 
-    modalSet('Leaderboard',
-      '<div class="ntsc-fr-meta">' + esc(LAST_ANALYSIS.testName || 'Result') + ' · ' + rows.length + ' student(s)</div>' +
+    const titleText = meta.displayTitle || LAST_ANALYSIS.testName || 'Result';
+    const idLabel = ids.length === 1 ? 'Exam ID used to fetch this leaderboard: ' : 'Exam IDs used to fetch these leaderboards: ';
+    const sourceNote = ids.length
+      ? '<div class="ntsc-fr-source-note">' + esc(idLabel + ids.join(', ')) + '</div>'
+      : '';
+    const stats = combined ? leaderboardSummaryHTML(rows, ids.length) : '';
+    const actions = combined
+      ? '<div class="ntsc-fr-lb-export"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-export-pdf">Export combined leaderboard PDF</button><span>Opens a print-ready report; choose “Save as PDF” in the print dialog.</span></div>'
+      : '';
+    const explanation = combined
+      ? 'True Rank is recalculated across every fetched leaderboard by total marks; it does not trust batch-specific server ranks. This normalizes batch S with A/B/C. Equal scores share a competition rank. Duplicate student Exam IDs are counted once; the higher total is kept if duplicate entries differ.'
+      : 'Same data as the site\'s Leader Board tab (ExaminationHall/GetLeaderboardScore).';
+
+    modalSet(meta.modalTitle || 'Leaderboard',
+      '<div class="ntsc-fr-meta">' + esc(titleText) + ' · ' + rows.length + ' student(s)</div>' +
+      sourceNote + stats + actions +
       '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
-      '<div class="ntsc-fr-note">Same data as the site\'s Leader Board tab (ExaminationHall/GetLeaderboardScore).</div>');
+      '<div class="ntsc-fr-note">' + esc(explanation) + '</div>');
+
+    const exportButton = combined && modalEl ? modalEl.querySelector('#ntsc-fr-export-pdf') : null;
+    if (exportButton) exportButton.addEventListener('click', () => openLeaderboardPrint(rows, names, meta));
+  }
+
+  function normalizeLeaderboardId(raw) {
+    const label = String(raw == null ? '' : raw).trim();
+    if (!label) return null;
+    const numeric = /^\d+$/.test(label) ? Number(label) : NaN;
+    const isSafeNumber = Number.isSafeInteger(numeric);
+    const canonicalLabel = isSafeNumber ? String(numeric) : label;
+    return { label: canonicalLabel, value: isSafeNumber ? numeric : label, key: canonicalLabel };
+  }
+
+  function parseLeaderboardIds(raw) {
+    const parts = String(raw == null ? '' : raw).split(/[\s,;]+/).filter(Boolean);
+    const seen = new Set();
+    const sources = [];
+    parts.forEach((part) => {
+      const source = normalizeLeaderboardId(part);
+      if (source && !seen.has(source.key)) {
+        seen.add(source.key);
+        sources.push(source);
+      }
+    });
+    return sources;
+  }
+
+  async function fetchLeaderboardRows(source) {
+    const response = await apiFetch(API.leaderboard, { method: 'POST', body: { id: source.value } });
+    const payload = response && response.json;
+    const statusCode = payload && Number(payload.statusCode);
+    if (!response || response.status < 200 || response.status >= 300 || (Number.isFinite(statusCode) && statusCode >= 400)) {
+      const reason = payload && (payload.message || payload.title);
+      throw new Error(reason || ('Request failed' + (response && response.status ? ' (HTTP ' + response.status + ')' : '.')));
+    }
+
+    const returnedRows = payload && payload.data && Array.isArray(payload.data.leaderboardScore)
+      ? payload.data.leaderboardScore
+      : null;
+    const rows = returnedRows ? returnedRows.filter((row) => row && typeof row === 'object') : null;
+    if (!rows || !rows.length) {
+      lbRemember(source.value, 'none');
+      throw new Error((payload && payload.message) || 'No leaderboard rows were returned.');
+    }
+    lbRemember(source.value, 'ok');
+    return { id: source.label, requestId: source.value, rows: rows };
+  }
+
+  function rankCombinedRows(rows) {
+    const ranked = rows.map((row, index) => ({ row: row, index: index, score: leaderboardScore(row.totalMarks) }));
+    ranked.sort((a, b) => {
+      if (a.score == null && b.score != null) return 1;
+      if (a.score != null && b.score == null) return -1;
+      if (a.score == null && b.score == null) return a.index - b.index;
+      return (b.score - a.score) || (a.index - b.index);
+    });
+
+    let previousScore = null;
+    let previousRank = 0;
+    ranked.forEach((item, index) => {
+      const tied = item.score != null && previousScore != null && item.score === previousScore;
+      const trueRank = tied ? previousRank : index + 1;
+      item.row.__trueRank = trueRank;
+      previousScore = item.score;
+      previousRank = trueRank;
+    });
+    return ranked.map((item) => item.row);
+  }
+
+  function mergeLeaderboardRows(sourceResults) {
+    const rows = [];
+    const byExamId = new Map();
+    sourceResults.forEach((source) => {
+      const sourceId = String(source.id);
+      source.rows.forEach((raw) => {
+        const row = Object.assign({}, raw, {
+          __sourceIds: [sourceId],
+          __siteRanks: [{ id: sourceId, rank: raw && raw.ranks != null ? raw.ranks : null }]
+        });
+        const examId = raw && raw.examId != null ? String(raw.examId).trim() : '';
+        if (!examId) { rows.push(row); return; }
+
+        const key = 'exam:' + examId;
+        const prior = byExamId.get(key);
+        if (!prior) {
+          byExamId.set(key, row);
+          rows.push(row);
+          return;
+        }
+
+        if (prior.__sourceIds.indexOf(sourceId) < 0) {
+          prior.__sourceIds.push(sourceId);
+          prior.__siteRanks.push({ id: sourceId, rank: raw && raw.ranks != null ? raw.ranks : null });
+        }
+        const priorScore = leaderboardScore(prior.totalMarks);
+        const candidateScore = leaderboardScore(raw && raw.totalMarks);
+        if (candidateScore != null && (priorScore == null || candidateScore > priorScore)) {
+          const replacement = Object.assign({}, raw, {
+            __sourceIds: prior.__sourceIds,
+            __siteRanks: prior.__siteRanks
+          });
+          const rowIndex = rows.indexOf(prior);
+          if (rowIndex >= 0) rows[rowIndex] = replacement;
+          byExamId.set(key, replacement);
+        }
+      });
+    });
+    return rankCombinedRows(rows);
+  }
+
+  async function openLeaderboardById(source) {
+    if (lbBusy) return;
+    lbBusy = true;
+    modalLoading('Fetching leaderboard for exam ID ' + source.label + '…', 'Leaderboard by Exam ID');
+    try {
+      const result = await fetchLeaderboardRows(source);
+      renderLeaderboard(result.rows, [], {
+        kind: 'by-id',
+        ids: [source.label],
+        displayTitle: 'Leaderboard by Exam ID',
+        modalTitle: 'Leaderboard by Exam ID',
+        currentPaperId: LAST_ANALYSIS.testPaperId,
+        currentExamId: LAST_ANALYSIS.examId
+      });
+    } catch (e) {
+      modalMessage('Leaderboard by Exam ID', source.label + ': ' + (e.message || 'Could not load this leaderboard.'));
+    } finally {
+      lbBusy = false;
+    }
+  }
+
+  async function openCombinedLeaderboard(sources) {
+    if (lbBusy) return;
+    lbBusy = true;
+    modalLoading('Fetching ' + sources.length + ' leaderboards…', 'Combined Leaderboard');
+    try {
+      const settled = await Promise.allSettled(sources.map(fetchLeaderboardRows));
+      const failed = [];
+      const results = [];
+      settled.forEach((item, index) => {
+        if (item.status === 'fulfilled') results.push(item.value);
+        else failed.push(sources[index].label + ': ' + ((item.reason && item.reason.message) || 'request failed'));
+      });
+
+      if (failed.length) {
+        modalMessage('Combined leaderboard unavailable',
+          'Every source must load before true ranks can be trusted. Fix or check these ID(s), then retry: ' + failed.join(' | '));
+        return;
+      }
+
+      const merged = mergeLeaderboardRows(results);
+      if (!merged.length) {
+        modalMessage('Combined leaderboard', 'The selected leaderboards contained no student rows.');
+        return;
+      }
+      renderLeaderboard(merged, [], {
+        kind: 'combined',
+        ids: sources.map((source) => source.label),
+        displayTitle: 'Combined leaderboard',
+        modalTitle: 'Combined Leaderboard',
+        currentPaperId: LAST_ANALYSIS.testPaperId,
+        currentExamId: LAST_ANALYSIS.examId
+      });
+    } catch (e) {
+      modalMessage('Combined leaderboard unavailable', e.message || 'Could not load the selected leaderboards.');
+    } finally {
+      lbBusy = false;
+    }
+  }
+
+  function openLeaderboardPrint(rows, subjects, meta) {
+    let printWindow = null;
+    try { printWindow = window.open('', '_blank'); } catch (e) { printWindow = null; }
+    if (!printWindow) {
+      toast('Popup blocked — allow pop-ups to export the PDF report');
+      return;
+    }
+
+    const names = leaderboardSubjectNames(rows, subjects);
+    const ids = Array.isArray(meta.ids) ? meta.ids.map(String) : [];
+    const stats = leaderboardStats(rows);
+    const statCards = [
+      ['Students', String(rows.length)],
+      ['Source leaderboards', String(ids.length)],
+      ['Average marks', displayLeaderboardNumber(stats.average)],
+      ['Median marks', displayLeaderboardNumber(stats.median)],
+      ['Top score', displayLeaderboardNumber(stats.highest)],
+      ['Lowest score', displayLeaderboardNumber(stats.lowest)]
+    ].map((card) => '<div class="stat"><span>' + esc(card[0]) + '</span><b>' + esc(card[1]) + '</b></div>').join('');
+
+    const tableHead = '<tr><th>#</th><th>Student</th>' + names.map((name) => '<th>' + esc(name) + '</th>').join('') +
+      '<th>Total marks</th><th>Site rank(s)</th><th>True rank</th><th>Source ID(s)</th></tr>';
+    const tableRows = rows.map((row, index) => {
+      const subjectsHtml = names.map((name, subjectIndex) => '<td>' + esc(leaderboardSubjectScore(row, name, subjectIndex, meta.kind !== 'combined' && Array.isArray(subjects) && subjects.length > 0)) + '</td>').join('');
+      return '<tr><td>' + (index + 1) + '</td>' +
+        '<td class="student">' + esc(row.studentName || ('Student ' + (index + 1))) + '</td>' +
+        subjectsHtml +
+        '<td><b>' + esc(row.totalMarks != null ? row.totalMarks : '—') + '</b></td>' +
+        '<td>' + esc(siteRankText(row)) + '</td>' +
+        '<td class="true-rank"><b>' + esc(row.__trueRank != null ? row.__trueRank : '—') + '</b></td>' +
+        '<td>' + esc((row.__sourceIds || []).join(', ') || '—') + '</td></tr>';
+    }).join('');
+    const generatedAt = new Date().toLocaleString();
+    const sourceLine = ids.length ? ids.join(', ') : '—';
+    const reportHTML = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<title>NTSC Combined Leaderboard</title><style>' +
+      '*{box-sizing:border-box}body{margin:0;background:#eef3f8;color:#15253b;font:12px/1.45 Arial,Helvetica,sans-serif}.report{max-width:1500px;margin:24px auto;padding:28px;background:#fff;border:1px solid #dce5ef;border-radius:14px}.toolbar{display:flex;justify-content:flex-end;align-items:center;gap:12px;margin-bottom:16px;color:#65758b}.toolbar button{border:0;border-radius:8px;background:#087caf;color:#fff;font-weight:700;padding:10px 16px;cursor:pointer}.hero{border-radius:12px;padding:22px 26px;background:linear-gradient(120deg,#063b67,#0785bd);color:#fff}.eyebrow{font-size:10px;letter-spacing:1.5px;text-transform:uppercase;opacity:.8}.hero h1{font-size:26px;margin:5px 0 4px}.hero p{margin:4px 0;opacity:.92}.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin:16px 0}.stat{border:1px solid #e1eaf3;background:#f7faff;border-radius:10px;padding:11px 13px}.stat span{display:block;color:#697a90;font-size:9px;letter-spacing:.65px;text-transform:uppercase}.stat b{display:block;margin-top:4px;color:#0b4c78;font-size:16px}.rule{margin:0 0 14px;padding:10px 13px;background:#fff8e6;border-left:3px solid #e5a326;border-radius:0 7px 7px 0;color:#6c5a2c}.table-wrap{overflow:visible;border:1px solid #dfe7ef;border-radius:9px}table{width:100%;border-collapse:collapse;font-size:9px}thead{display:table-header-group}th{background:#eaf2f8;color:#35506b;text-align:left;font-size:8px;letter-spacing:.35px;text-transform:uppercase;padding:8px 6px;border-bottom:1px solid #d4e0ea}td{padding:7px 6px;border-bottom:1px solid #e9eef3;vertical-align:top}tbody tr:nth-child(even){background:#f9fbfd}tbody tr{break-inside:avoid;page-break-inside:avoid}.student{font-weight:700;color:#0b4c78}.true-rank{font-weight:700;color:#087caf}.foot{margin-top:12px;color:#74849a;font-size:9px}@page{size:A4 landscape;margin:11mm}@media print{body{background:#fff}.report{max-width:none;margin:0;padding:0;border:0;border-radius:0}.toolbar{display:none}.hero{print-color-adjust:exact;-webkit-print-color-adjust:exact}.stat,.rule,th,tbody tr:nth-child(even){print-color-adjust:exact;-webkit-print-color-adjust:exact}.table-wrap{border-radius:0}table{font-size:8px}th{font-size:7px;padding:6px 4px}td{padding:5px 4px}.stats{gap:7px;margin:12px 0}.stat{padding:8px 10px}.stat b{font-size:13px}}@media screen and (max-width:760px){.report{margin:0;padding:16px;border-radius:0}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.table-wrap{overflow:auto}table{min-width:850px}}' +
+      '</style></head><body><main class="report">' +
+      '<div class="toolbar"><span>Use “Save as PDF” in the print dialog.</span><button id="ntsc-print-button" type="button">Print / Save PDF</button></div>' +
+      '<header class="hero"><div class="eyebrow">NTSC Tools · Combined leaderboard</div><h1>Combined Leaderboard</h1>' +
+      '<p>Exam IDs used: ' + esc(sourceLine) + '</p><p>Generated ' + esc(generatedAt) + '</p></header>' +
+      '<section class="stats">' + statCards + '</section>' +
+      '<p class="rule">True Rank is recalculated across all selected leaderboards by total marks. Site Rank is retained for reference only, so batch S’s separate rank scale is normalized with A/B/C. Equal scores share a competition rank. Duplicate rows with the same student Exam ID are counted once; if scores differ, the higher total is used. Rows without an Exam ID are kept separately.</p>' +
+      '<div class="table-wrap"><table><thead>' + tableHead + '</thead><tbody>' + tableRows + '</tbody></table></div>' +
+      '<footer class="foot">Generated locally by NTSC Tools. Leaderboard data was fetched from ExaminationHall/GetLeaderboardScore.</footer>' +
+      '</main></body></html>';
+
+    try {
+      printWindow.document.open();
+      printWindow.document.write(reportHTML);
+      printWindow.document.close();
+      const printButton = printWindow.document.getElementById('ntsc-print-button');
+      if (printButton) printButton.addEventListener('click', () => { try { printWindow.print(); } catch (e) { /* ignore */ } });
+      setTimeout(() => {
+        try { printWindow.focus(); printWindow.print(); }
+        catch (e) { toast('Print preview is ready in the new tab'); }
+      }, 650);
+    } catch (e) {
+      try { printWindow.close(); } catch (ignored) { /* ignore */ }
+      toast('Could not open the PDF print view');
+    }
   }
 
   async function openLeaderboard() {
     if (lbBusy) return;
-    const id = LAST_ANALYSIS.testPaperId;
-    if (id == null) { toast('No leaderboard id for this result'); return; }
+    const source = normalizeLeaderboardId(LAST_ANALYSIS.testPaperId);
+    if (!source) { toast('No leaderboard ID for this result'); return; }
 
     lbBusy = true;
-    modalLoading('Loading leaderboard…');
+    modalLoading('Loading leaderboard…', 'Leaderboard');
     try {
-      const res = await apiFetch(API.leaderboard, { method: 'POST', body: { id } });
-      const payload = res.json;
-      const rows = payload && payload.data && Array.isArray(payload.data.leaderboardScore)
-        ? payload.data.leaderboardScore
-        : null;
-
-      if (rows && rows.length) {
-        lbRemember(id, 'ok');
-        renderLeaderboard(rows, LAST_ANALYSIS.subjects);
-      } else {
-        lbRemember(id, 'none');
-        modalMessage('Leaderboard', (payload && payload.message) || 'No leaderboard published for this result.');
-      }
+      const result = await fetchLeaderboardRows(source);
+      renderLeaderboard(result.rows, LAST_ANALYSIS.subjects, {
+        kind: 'current',
+        ids: [source.label],
+        displayTitle: LAST_ANALYSIS.testName || 'Result',
+        currentPaperId: LAST_ANALYSIS.testPaperId,
+        currentExamId: LAST_ANALYSIS.examId
+      });
     } catch (e) {
-      modalMessage('Leaderboard', 'Could not reach the leaderboard API.');
+      modalMessage('Leaderboard', source.label + ': ' + (e.message || 'Could not reach the leaderboard API.'));
     } finally {
       lbBusy = false;
     }
@@ -1095,8 +1434,8 @@
     m.querySelector('.ntsc-fr-modal-body').innerHTML = html;
   }
 
-  function modalLoading(text) {
-    modalSet('Result', '<div class="ntsc-fr-loading"><span class="ntsc-fr-spinner"></span>' + esc(text) + '</div>');
+  function modalLoading(text, title) {
+    modalSet(title || 'Result', '<div class="ntsc-fr-loading"><span class="ntsc-fr-spinner"></span>' + esc(text) + '</div>');
   }
 
   function modalMessage(title, text) {
@@ -1714,7 +2053,7 @@
     if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
   }
 
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1840,6 +2179,37 @@
       '<span>' + esc(d.desc) + '</span></span></label>';
   }
 
+  function leaderboardToolsHTML() {
+    return `
+      <section class="ntsc-fr-card" data-search="leaderboard by exam id combined batch true rank pdf source id">
+        <header class="ntsc-fr-card-h"><h3>Leaderboard tools</h3>
+          <p>Fetch a leaderboard by its exam/test ID, or combine 3–4 batch leaderboards into one ranked report.</p>
+        </header>
+        <div class="ntsc-fr-lb-tools">
+          <div class="ntsc-fr-lb-tool">
+            <h4>Leaderboard by Exam ID</h4>
+            <form id="ntsc-fr-lb-id-form" class="ntsc-fr-lb-form">
+              <label>Exam / leaderboard ID
+                <input id="ntsc-fr-lb-id" type="text" inputmode="text" placeholder="Enter one leaderboard ID" autocomplete="off" spellcheck="false">
+              </label>
+              <button type="submit" class="ntsc-fr-btn ntsc-fr-primary">Fetch leaderboard</button>
+            </form>
+            <p class="ntsc-fr-lb-help">This is the ID sent as <code>id</code> to the site’s leaderboard API (the test-paper/leaderboard ID, not a student’s attempt ID).</p>
+          </div>
+          <div class="ntsc-fr-lb-tool">
+            <h4>Combine batch leaderboards</h4>
+            <form id="ntsc-fr-lb-combine-form" class="ntsc-fr-lb-form ntsc-fr-lb-combine-form">
+              <label>Enter 3–4 unique leaderboard IDs
+                <textarea id="ntsc-fr-lb-ids" rows="3" placeholder="12345, 23456, 34567 (or one per line)" spellcheck="false"></textarea>
+              </label>
+              <button type="submit" class="ntsc-fr-btn ntsc-fr-primary">Combine &amp; calculate true ranks</button>
+            </form>
+            <p class="ntsc-fr-lb-help">The report merges students, preserves each site rank, recalculates True Rank across all selected boards, and includes a print-ready PDF export. Batch S’s separate rank scale is recalculated against A/B/C.</p>
+          </div>
+        </div>
+      </section>`;
+  }
+
   function settingsHTML() {
     let groups = '';
     OPT_GROUPS.forEach((g) => {
@@ -1854,12 +2224,13 @@
     return '' +
       '<div class="ntsc-fr-top">' +
           '<div class="ntsc-fr-brand"><span class="ntsc-fr-logo">N</span>' +
-          '<div><h2>NTSC Tools</h2><p>Result unlock · pop-up blocker · login vault · v' + esc(VERSION) + '</p></div></div>' +
+          '<div><h2>NTSC Tools</h2><p>Leaderboards · result unlock · pop-up blocker · login vault · v' + esc(VERSION) + '</p></div></div>' +
         '<input id="ntsc-fr-search" class="ntsc-fr-search" type="search" placeholder="Search settings…" autocomplete="off" spellcheck="false">' +
         '<button type="button" class="ntsc-fr-x" id="ntsc-fr-x" aria-label="Close settings">×</button>' +
       '</div>' +
       '<div class="ntsc-fr-scroll"><div class="ntsc-fr-wrap">' +
         '<div class="ntsc-fr-empty-search" id="ntsc-fr-noresult">No setting matches that.</div>' +
+        leaderboardToolsHTML() +
         groups +
         vaultCardHTML() +
         '<section class="ntsc-fr-card" data-search="phrase type open s.ntsc">' +
@@ -1918,8 +2289,38 @@
     if (statLbEl) statLbEl.textContent = String(LB_KNOWN.size);
   }
 
+  function wireLeaderboardTools() {
+    if (!settingsEl) return;
+    const singleForm = settingsEl.querySelector('#ntsc-fr-lb-id-form');
+    const singleInput = settingsEl.querySelector('#ntsc-fr-lb-id');
+    if (singleForm) singleForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const raw = String(singleInput && singleInput.value || '').trim();
+      if (!raw) { toast('Enter an exam / leaderboard ID first'); return; }
+      if (/[\s,;]/.test(raw)) { toast('Enter one ID only in the single-leaderboard field'); return; }
+      const source = normalizeLeaderboardId(raw);
+      if (!source) { toast('Enter a valid leaderboard ID'); return; }
+      closeSettings();
+      openLeaderboardById(source);
+    });
+
+    const combineForm = settingsEl.querySelector('#ntsc-fr-lb-combine-form');
+    const idsInput = settingsEl.querySelector('#ntsc-fr-lb-ids');
+    if (combineForm) combineForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const sources = parseLeaderboardIds(idsInput && idsInput.value);
+      if (sources.length < 3 || sources.length > 4) {
+        toast('Enter 3–4 unique leaderboard IDs (one per line or comma-separated)');
+        return;
+      }
+      closeSettings();
+      openCombinedLeaderboard(sources);
+    });
+  }
+
   function wireSettings() {
     if (!settingsEl) return;
+    wireLeaderboardTools();
 
     settingsEl.querySelectorAll('.ntsc-fr-opt[data-k] input').forEach((inp) => {
       inp.addEventListener('change', () => {
@@ -1940,20 +2341,20 @@
     if (search) {
       search.addEventListener('input', () => {
         const q = search.value.trim().toLowerCase();
-        let hits = 0;
         settingsEl.querySelectorAll('.ntsc-fr-opt[data-k]').forEach((row) => {
           const hit = !q || (row.getAttribute('data-search') || '').indexOf(q) !== -1;
           row.style.display = hit ? '' : 'none';
-          if (hit) hits++;
         });
+        let visibleCards = 0;
         settingsEl.querySelectorAll('.ntsc-fr-card').forEach((card) => {
           const rows = card.querySelectorAll('.ntsc-fr-opt[data-k]');
           const any = rows.length === 0
             ? !q || (card.getAttribute('data-search') || '').indexOf(q) !== -1
             : Array.prototype.some.call(rows, (r) => r.style.display !== 'none');
           card.style.display = any ? '' : 'none';
+          if (any) visibleCards++;
         });
-        if (noResult) noResult.style.display = hits ? 'none' : 'block';
+        if (noResult) noResult.style.display = visibleCards ? 'none' : 'block';
       });
     }
 
@@ -2182,7 +2583,7 @@
   .ntsc-fr-toast.ntsc-fr-show{opacity:1;transform:translateX(-50%) translateY(0)}
   .ntsc-fr-modal-root{position:fixed;inset:0;z-index:2147483200;display:flex;align-items:center;justify-content:center;padding:18px}
   .ntsc-fr-modal-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.55);backdrop-filter:blur(2px)}
-  .ntsc-fr-modal{position:relative;width:min(720px,96vw);max-height:86vh;display:flex;flex-direction:column;background:#fff;color:#0f172a;border-radius:14px;box-shadow:0 24px 60px rgba(15,23,42,.35);font:13px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+  .ntsc-fr-modal{position:relative;width:min(1060px,96vw);max-height:86vh;display:flex;flex-direction:column;background:#fff;color:#0f172a;border-radius:14px;box-shadow:0 24px 60px rgba(15,23,42,.35);font:13px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
   .ntsc-fr-modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #eef2f7;background:#f8fbff}
   .ntsc-fr-modal-title{font-weight:700;font-size:14px;color:#0b4f7a}
   .ntsc-fr-modal-x{border:0;background:transparent;font-size:22px;line-height:1;color:#64748b;cursor:pointer}
@@ -2193,6 +2594,7 @@
   @keyframes ntsc-fr-spin{to{transform:rotate(360deg)}}
   .ntsc-fr-empty{color:#475569;padding:10px 2px}
   .ntsc-fr-meta{color:#64748b;font-size:12px;margin-bottom:12px}
+  .ntsc-fr-source-note{margin:-5px 0 12px;padding:7px 10px;border-left:3px solid #0785bd;border-radius:0 7px 7px 0;background:#f0f9ff;color:#41647e;font-size:11px;overflow-wrap:anywhere}
   .ntsc-fr-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:14px}
   .ntsc-fr-kpi{background:#f8fbff;border:1px solid #e6eef7;border-radius:10px;padding:9px 12px}
   .ntsc-fr-kpi span{display:block;color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:.4px}
@@ -2211,6 +2613,11 @@
   .ntsc-fr-lb-name{white-space:nowrap;font-weight:600;color:#0b4f7a}
   .ntsc-fr-lb tr.ntsc-fr-you td{background:#eff6ff}
   .ntsc-fr-you-tag{font-size:9.5px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;background:#007fbe;color:#fff;border-radius:5px;padding:1px 5px;margin-left:4px}
+  .ntsc-fr-lb-stats{grid-template-columns:repeat(auto-fit,minmax(115px,1fr));margin:8px 0 14px}
+  .ntsc-fr-lb-export{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px}
+  .ntsc-fr-lb-export span{color:#64748b;font-size:11px}
+  .ntsc-fr-lb-ranks,.ntsc-fr-lb-sources{max-width:220px;overflow-wrap:anywhere;font-size:11px}
+  .ntsc-fr-analysis-id-note{display:inline-block;max-width:calc(100% - 20px);margin:8px 10px;padding:5px 9px;border-left:3px solid #0785bd;border-radius:0 6px 6px 0;background:#f0f9ff;color:#527087;font:500 11px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow-wrap:anywhere}
 
   /* ---- settings screen (full-page takeover) ---- */
   html.ntsc-fr-settings-open,html.ntsc-fr-settings-open body{overflow:hidden!important}
@@ -2250,6 +2657,18 @@
   .ntsc-fr-stats span{display:block;font-size:24px;font-weight:700;color:#007fbe}
   .ntsc-fr-stats b{display:block;margin-top:3px;font-size:11.5px;font-weight:500;color:#64748b}
   .ntsc-fr-actions{display:flex;flex-wrap:wrap;gap:10px;padding:16px 18px}
+  .ntsc-fr-lb-tools{padding:2px 18px 10px}
+  .ntsc-fr-lb-tool{padding:15px 0}
+  .ntsc-fr-lb-tool+.ntsc-fr-lb-tool{border-top:1px solid #eef2f7}
+  .ntsc-fr-lb-tool h4{margin:0 0 10px;color:#0b4f7a;font-size:13px;font-weight:700}
+  .ntsc-fr-lb-form{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:10px}
+  .ntsc-fr-lb-form label{display:block;min-width:0;color:#475569;font-size:11.5px;font-weight:600}
+  .ntsc-fr-lb-form input,.ntsc-fr-lb-form textarea{display:block;width:100%;box-sizing:border-box;margin-top:5px;padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;font:13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;outline:none}
+  .ntsc-fr-lb-form input:focus,.ntsc-fr-lb-form textarea:focus{border-color:#007fbe;box-shadow:0 0 0 3px rgba(0,127,190,.14)}
+  .ntsc-fr-lb-form textarea{min-height:74px;resize:vertical;line-height:1.5}
+  .ntsc-fr-lb-form .ntsc-fr-btn{white-space:nowrap}
+  .ntsc-fr-lb-help{margin:8px 0 0;color:#78879a;font-size:11px;line-height:1.5}
+  .ntsc-fr-lb-help code{padding:1px 4px;border-radius:4px;background:#f1f5f9;color:#0b4f7a;font:10.5px ui-monospace,SFMono-Regular,Menlo,monospace}
   .ntsc-fr-btn{border:1px solid #cbd5e1;background:#fff;border-radius:9px;padding:9px 15px;font-size:13px;font-weight:600;color:#0f172a;cursor:pointer}
   .ntsc-fr-btn:hover{background:#eff6ff;border-color:#bfdbfe}
   .ntsc-fr-btn.ntsc-fr-danger{color:#b91c1c;border-color:#fecaca}
@@ -2310,6 +2729,8 @@
     .ntsc-fr-search{order:3;max-width:none;width:100%;margin-left:0}
     .ntsc-fr-opt{padding:14px}
     .ntsc-fr-opt.ntsc-fr-sub{padding-left:28px}
+    .ntsc-fr-lb-form{grid-template-columns:1fr}
+    .ntsc-fr-lb-form .ntsc-fr-btn{width:100%}
     .ntsc-fr-scroll{padding:14px 12px 32px}
   }
     `;
@@ -2331,7 +2752,7 @@
 
   function updateBadge() {
     if (!badgeEl) return;
-    const on = cfg.autoUnlock || cfg.forceClick || cfg.hidePopup;
+    const on = cfg.autoUnlock || cfg.forceClick || cfg.forceLeaderboard || cfg.hidePopup;
     badgeEl.classList.toggle('ntsc-fr-off', !on);
     badgeEl.querySelector('.ntsc-fr-text').textContent = on ? 'NTSC Tools' : 'NTSC Tools · off';
   }
@@ -2373,6 +2794,7 @@
       resultButtons().forEach(processButton);
     } catch (e) { log('scan error', e); }
     try { syncLeaderboardPill(); } catch (e) { log('pill error', e); }
+    try { syncAnalysisIdNote(); } catch (e) { log('analysis ID note error', e); }
     try { sweepPopups(); } catch (e) { log('popup sweep error', e); }
     try { vaultTick(); } catch (e) { log('vault tick error', e); }
     const counter = document.getElementById('ntsc-fr-count');
