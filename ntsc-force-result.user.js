@@ -1919,10 +1919,12 @@
     });
     let rank = 0;
     let previous = null;
-    ranked.forEach((item, index) => {
+    ranked.forEach((item) => {
       if (item.total == null) item.trueRank = '—';
       else {
-        if (previous === null || item.total !== previous) rank = index + 1;
+        // Dense ranking: tied marks share a rank, and the next score gets
+        // the next consecutive rank (no gaps like 62, 64, 65).
+        if (previous === null || item.total !== previous) rank++;
         item.trueRank = rank;
         previous = item.total;
       }
@@ -2014,7 +2016,7 @@
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
       doc.setTextColor(148, 174, 195);
-      doc.text('True Rank recalculates placement across combined boards; tied scores share rank. Board Rank is unchanged.', margin, pageHeight - 7);
+      doc.text('True Rank uses fetched numeric marks only; tied marks share a consecutive rank, and unscored rows are unranked. Board Rank is unchanged.', margin, pageHeight - 7);
       doc.text(pageNumber + ' / ' + pageCount, pageWidth - margin, pageHeight - 7, { align: 'right' });
     }
     doc.save('combined-leaderboard.pdf');
@@ -2042,7 +2044,7 @@
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
-        '<div class="ntsc-fr-note">True Rank is recalculated across all unique students by total marks, so isolated batch ranks (for example S) are adjusted against the other selected batches. Tied scores share rank. Board Rank preserves the original source rank.</div>');
+        '<div class="ntsc-fr-note">True Rank uses available numeric marks from the fetched rows, including isolated batches such as S. Tied marks share a consecutive dense rank (no gaps); rows without a comparable score show —. Board Rank preserves the original source rank.</div>');
       const downloadBtn = modalEl.querySelector('#ntsc-fr-download-combined');
       if (downloadBtn) downloadBtn.addEventListener('click', () => downloadCombinedReport(rows));
     } catch (e) { modalMessage('Combined leaderboard unavailable', e.message || 'One or more leaderboard IDs could not be fetched.'); }
