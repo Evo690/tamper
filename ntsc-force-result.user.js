@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.8.0
+// @version      1.9.0
 // @description  NTSC result unlock, leaderboard by exam ID and combined batch leaderboard reports, home pop-up blocker, and optional login vault. Open tools from the badge, Alt+N, s.ntsc, or /#ntsc-settings.
 // @author       arena
 // @license      MIT
@@ -1719,7 +1719,7 @@
     if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
   }
 
-  const VERSION = '1.8.0';
+  const VERSION = '1.9.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1855,7 +1855,7 @@
       '<div class="ntsc-fr-lb-divider"></div>' +
       '<label>Combine leaderboards <span>Enter 2–4 IDs, separated by commas or new lines.</span><textarea id="ntsc-fr-lb-ids" rows="3" placeholder="ID for batch A&#10;ID for batch B&#10;ID for batch C&#10;ID for batch S"></textarea></label>' +
       '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-lb-combine">Fetch &amp; combine</button>' +
-      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata; True Rank keeps each source rank as its base and adds the known students from the other system who scored higher. Adjustments stop after the last S rank returned.</p>' +
+      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S rank system is detected from response metadata or rank patterns; True Rank keeps each source rank as its base and adds known higher-scoring students from the other system through the last S rank returned.</p>' +
       '</div></section>';
   }
 
@@ -1899,14 +1899,65 @@
     });
   }
 
+  function rankOrderAgreement(rowsA, rowsB) {
+    let agreements = 0;
+    let comparisons = 0;
+    rowsA.forEach((a) => {
+      const scoreA = numberValue(a && a.totalMarks);
+      const rankA = numberValue(a && (a.ranks != null ? a.ranks : a.rank));
+      if (scoreA == null || rankA == null) return;
+      rowsB.forEach((b) => {
+        const scoreB = numberValue(b && b.totalMarks);
+        const rankB = numberValue(b && (b.ranks != null ? b.ranks : b.rank));
+        if (scoreB == null || rankB == null || scoreA === scoreB) return;
+        comparisons++;
+        if ((scoreA > scoreB && rankA < rankB) || (scoreA < scoreB && rankA > rankB)) agreements++;
+      });
+    });
+    return { agreements: agreements, comparisons: comparisons };
+  }
+
+  function inferSGroupFromRanks(groups) {
+    // ABC ranks share one ordering, while S ranks restart within their own
+    // leaderboard. If the API omits batch labels, the S source is the clear
+    // outlier in cross-board score/rank ordering.
+    if (groups.length !== 4) return null;
+    const consistency = groups.map((group, i) => {
+      let agreements = 0;
+      let comparisons = 0;
+      groups.forEach((other, j) => {
+        if (i === j) return;
+        const result = rankOrderAgreement(group.rows, other.rows);
+        agreements += result.agreements;
+        comparisons += result.comparisons;
+      });
+      return { group: group, rate: comparisons ? agreements / comparisons : 0, comparisons: comparisons };
+    }).sort((a, b) => a.rate - b.rate);
+    const outlier = consistency[0];
+    const next = consistency[1];
+    if (outlier.comparisons >= 4 && next.rate >= 0.65 && next.rate - outlier.rate >= 0.15) {
+      outlier.group.sDetection = 'rank-pattern';
+      return outlier.group;
+    }
+    return null;
+  }
+
   function combineLeaderboardRows(groups) {
-    // Detect the independent S ranking from batch metadata in the API payload
-    // or leaderboard rows. ABC ranks are already combined by the site.
+    // Detect S by explicit batch metadata first; fall back to the distinct
+    // rank reset when A/B/C already share a combined rank ordering.
     groups.forEach((group) => {
       group.isSBatch = hasSBatchMetadata(group.metadata, 0) ||
         group.rows.some((row) => hasSBatchMetadata(row, 0));
+      if (group.isSBatch) group.sDetection = 'metadata';
     });
-    const sGroups = groups.filter((group) => group.isSBatch);
+    let sGroups = groups.filter((group) => group.isSBatch);
+    if (!sGroups.length) {
+      const inferred = inferSGroupFromRanks(groups);
+      if (inferred) {
+        inferred.isSBatch = true;
+        sGroups = [inferred];
+      }
+    }
     const singleSGroup = sGroups.length === 1 ? sGroups[0] : null;
     let sLastKnownRank = null;
     if (singleSGroup) {
@@ -1965,6 +2016,7 @@
       item.trueRank = item.localRankNumber + otherBatchAhead;
     });
     ranked.sBatchCount = sGroups.length;
+    ranked.sDetection = sGroups.length === 1 ? sGroups[0].sDetection || 'metadata' : '';
     return ranked;
   }
 
@@ -2085,7 +2137,7 @@
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       const rankNote = hasOneSBatch
         ? 'A/B/C ranks are already combined by the site; S ranks are local. Each True Rank uses its source rank as the base, then adds known higher-scoring students from the other group. Adjustments are shown only through the largest S rank returned; later ABC rank positions show —.'
-        : 'The S batch could not be identified from the returned batch metadata, so no ranks were adjusted. True Rank shows the source-reported rank; confirm the API response contains batch/shift labels to enable S adjustment.';
+        : 'The separate rank system could not be identified from response metadata or rank patterns, so no ranks were adjusted. True Rank shows source-reported ranks rather than guessing.';
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
         '<div class="ntsc-fr-note">' + esc(rankNote) + ' Board Rank stays as reported by each board.</div>');
