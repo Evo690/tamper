@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.6.0
+// @version      1.7.0
 // @description  NTSC result unlock, leaderboard by exam ID and combined batch leaderboard reports, home pop-up blocker, and optional login vault. Open tools from the badge, Alt+N, s.ntsc, or /#ntsc-settings.
 // @author       arena
 // @license      MIT
 // @icon         https://ntsc.narayanatalent.com/favicon.ico
+// @require      https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js
 // @updateURL    https://raw.githubusercontent.com/Evo690/tamper/main/ntsc-force-result.user.js
 // @downloadURL  https://raw.githubusercontent.com/Evo690/tamper/main/ntsc-force-result.user.js
 // @match        https://ntsc.narayanatalent.com/*
@@ -1718,7 +1719,7 @@
     if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
   }
 
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1929,18 +1930,94 @@
     return ranked;
   }
 
-  function printableCombinedReport(rows) {
-    const body = rows.map((item) => '<tr><td class="rank">' + esc(item.trueRank) + '</td><td>' + esc(item.name) + '</td>' +
-      '<td>' + esc(item.total == null ? '—' : item.total) + '</td><td>' + esc(item.boardRank) + '</td></tr>').join('');
-    const html = '<!doctype html><html><head><meta charset="utf-8"><title>Combined leaderboard</title><style>' +
-      '@page{size:A4 landscape;margin:14mm}*{box-sizing:border-box}html,body{min-height:100%;background:#0b1220!important;color:#e5edf7!important}body{font:12px Arial,sans-serif;margin:0;padding:24px}header{border-bottom:2px solid #22a6d5;padding:0 0 12px;margin-bottom:18px}h1{font-size:24px;margin:0;color:#e6f6ff}table{width:100%;border-collapse:collapse;font-size:10px;background:#111c2d}th{background:#123b59;color:#e8f7ff;text-align:left;padding:9px}td{padding:8px;border-bottom:1px solid #26364b;color:#dce6f2}tbody tr:nth-child(even){background:#172438}.rank{font-weight:bold;color:#58c7f4}.foot{margin-top:12px;font-size:9px;color:#9caec3}@media print{html,body{print-color-adjust:exact;-webkit-print-color-adjust:exact}thead{display:table-header-group}tr{break-inside:avoid}}' +
-      '</style></head><body><header><h1>Combined leaderboard</h1></header>' +
-      '<table><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table>' +
-      '<p class="foot">True Rank is recalculated by descending total marks across the combined leaderboards; equal scores share a competition rank. Board Rank is the rank reported by the source leaderboard.</p>' +
-      "<script>window.addEventListener('load',function(){setTimeout(function(){window.print()},250)});</script></body></html>";
-    const win = window.open('', '_blank');
-    if (!win) { toast('Allow pop-ups to print or save the PDF'); return; }
-    win.document.open(); win.document.write(html); win.document.close();
+  function downloadCombinedReport(rows) {
+    const Pdf = (typeof jspdf !== 'undefined' && jspdf.jsPDF) ||
+      (typeof jsPDF !== 'undefined' && jsPDF);
+    if (!Pdf) { toast('PDF generator did not load — reload the page and try again'); return; }
+
+    const doc = new Pdf({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const margin = 14;
+    const rowHeight = 8;
+    const columns = [
+      { title: 'True Rank', x: margin, width: 25 },
+      { title: 'Student', x: margin + 25, width: 154 },
+      { title: 'Total Marks', x: margin + 179, width: 44 },
+      { title: 'Board Rank', x: margin + 223, width: 46 }
+    ];
+    let page = 1;
+    let y = 0;
+
+    function pageBackground() {
+      doc.setFillColor(11, 18, 32);
+      doc.rect(0, 0, pageWidth, pageHeight, 'F');
+    }
+
+    function drawPageHeader(firstPage) {
+      pageBackground();
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(firstPage ? 20 : 14);
+      doc.setTextColor(230, 246, 255);
+      doc.text('Combined leaderboard', margin, firstPage ? 19 : 16);
+      doc.setDrawColor(34, 166, 213);
+      doc.setLineWidth(0.6);
+      doc.line(margin, 25, pageWidth - margin, 25);
+      const headY = 30;
+      doc.setFillColor(18, 59, 89);
+      doc.rect(margin, headY, pageWidth - margin * 2, 9, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(232, 247, 255);
+      columns.forEach((col, index) => {
+        const x = index === 0 ? col.x + 3 : col.x + 2;
+        doc.text(col.title, x, headY + 5.8);
+      });
+      y = headY + 9;
+    }
+
+    function fitText(value, maxWidth) {
+      let text = String(value == null || value === '' ? '-' : value);
+      if (doc.getTextWidth(text) <= maxWidth) return text;
+      while (text.length > 1 && doc.getTextWidth(text + '...') > maxWidth) text = text.slice(0, -1);
+      return text + '...';
+    }
+
+    drawPageHeader(true);
+    rows.forEach((item, index) => {
+      if (y + rowHeight > pageHeight - 14) {
+        doc.addPage('a4', 'landscape');
+        page++;
+        drawPageHeader(false);
+      }
+      if (index % 2 === 1) {
+        doc.setFillColor(23, 36, 56);
+        doc.rect(margin, y, pageWidth - margin * 2, rowHeight, 'F');
+      }
+      doc.setDrawColor(38, 54, 75);
+      doc.setLineWidth(0.15);
+      doc.line(margin, y + rowHeight, pageWidth - margin, y + rowHeight);
+      doc.setFont('helvetica', index === 0 ? 'bold' : 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(88, 199, 244);
+      doc.text(String(item.trueRank == null ? '-' : item.trueRank), columns[0].x + 3, y + 5.4);
+      doc.setTextColor(220, 230, 242);
+      doc.text(fitText(item.name, columns[1].width - 5), columns[1].x + 2, y + 5.4);
+      doc.text(fitText(item.total == null ? '-' : item.total, columns[2].width - 4), columns[2].x + 2, y + 5.4);
+      doc.text(fitText(item.boardRank, columns[3].width - 4), columns[3].x + 2, y + 5.4);
+      y += rowHeight;
+    });
+
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+      doc.setPage(pageNumber);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(148, 174, 195);
+      doc.text('True Rank recalculates placement across combined boards; tied scores share rank. Board Rank is unchanged.', margin, pageHeight - 7);
+      doc.text(pageNumber + ' / ' + pageCount, pageWidth - margin, pageHeight - 7, { align: 'right' });
+    }
+    doc.save('combined-leaderboard.pdf');
   }
 
   async function openLeaderboardById(rawId) {
@@ -1964,10 +2041,10 @@
       const body = rows.map((item) => '<tr><td><b>' + esc(item.trueRank) + '</b></td><td class="ntsc-fr-lb-name">' + esc(item.name) +
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
-        '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-print-combined">Print / Save PDF</button></div>' +
+        '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
         '<div class="ntsc-fr-note">True Rank is recalculated across all unique students by total marks, so isolated batch ranks (for example S) are adjusted against the other selected batches. Tied scores share rank. Board Rank preserves the original source rank.</div>');
-      const printBtn = modalEl.querySelector('#ntsc-fr-print-combined');
-      if (printBtn) printBtn.addEventListener('click', () => printableCombinedReport(rows));
+      const downloadBtn = modalEl.querySelector('#ntsc-fr-download-combined');
+      if (downloadBtn) downloadBtn.addEventListener('click', () => downloadCombinedReport(rows));
     } catch (e) { modalMessage('Combined leaderboard unavailable', e.message || 'One or more leaderboard IDs could not be fetched.'); }
   }
 
