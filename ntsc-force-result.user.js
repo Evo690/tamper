@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.4.0
-// @description  Unlocks the Exam Hall "Result" button when NTSC leaves it disabled (result published but flag not updated / exam-hall glitch), forces the Leader Board tab on results that hide it, and kills the full-screen "Special Announcement" home page pop-up. One settings screen: click the badge, press Alt+N, type s.ntsc, or open /#ntsc-settings.
+// @version      1.5.0
+// @description  Unlocks the Exam Hall "Result" button when NTSC leaves it disabled (result published but flag not updated / exam-hall glitch), forces the Leader Board tab on results that hide it, and kills the full-screen "Special Announcement" home page pop-up. Adds an optional Login Vault (OFF by default): save several accounts/profiles, auto-open the login page and fill them in. One settings screen: click the badge, press Alt+N, type s.ntsc, or open /#ntsc-settings.
 // @author       arena
 // @license      MIT
 // @icon         https://ntsc.narayanatalent.com/favicon.ico
@@ -166,7 +166,15 @@
     openOnType: true,        // type "s.ntsc" anywhere on the page to open
     openOnHotkey: true,      // Alt + N
     openOnUrl: true,         // /#ntsc-settings  or  /s.ntsc
-    typePhrase: 's.ntsc'     // the phrase for openOnType
+    typePhrase: 's.ntsc',    // the phrase for openOnType
+
+    // ---- login vault (1.5.0) — PERSONAL feature, OFF by default ----
+    // Plain text, stored in Tampermonkey storage on this machine only.
+    vaultEnabled: false,     // master switch — the whole vault stays dark until you turn it on
+    vaultAutoOpen: false,    // when logged out, open the login page once per tab
+    vaultAutoFill: true,     // type the active account into the login form
+    vaultAutoSubmit: false,  // press Sign in after filling (blocked by the security check anyway)
+    vaultActiveId: ''        // id of the selected profile/account
   };
 
   const cfg = Object.assign({}, DEFAULTS, loadCfg());
@@ -1300,7 +1308,413 @@
    *     Esc (or the x) closes.
    * ==================================================================== */
 
-  const VERSION = '1.4.0';
+  /* ====================================================================
+   * 6d. LOGIN VAULT — multiple accounts, auto-open + autofill (1.5.0)
+   * --------------------------------------------------------------------
+   * Personal feature, OFF by default (vaultEnabled=false). Profiles live
+   * in Tampermonkey storage (GM_setValue) as PLAIN TEXT — no encryption,
+   * by design, on this machine only. Nothing is ever sent anywhere.
+   *
+   *   · add as many accounts as you like, pick the active one
+   *   · "Open login & fill" jumps to /login and types the details
+   *   · vaultAutoOpen: when logged out, the login page opens itself
+   *   · vaultAutoFill: the form is filled the moment it renders
+   *   · vaultAutoSubmit: presses Sign in (usually blocked by recaptcha)
+   * ================================================================== */
+
+  const VAULT_STORE_KEY = 'ntscVaultProfiles';
+  const VAULT_DEFAULT_PATH = '/login';
+  const VAULT_FILL_GAP = 4000;   // ms — never fight the user's typing
+
+  let vaultProfiles = loadVaultProfiles();
+  let vaultFilledAt = 0;
+  let vaultPickerEl = null;
+  let vaultPillEl = null;
+  let vaultEditId = '';
+
+  function loadVaultProfiles() {
+    try {
+      const raw = (typeof GM_getValue === 'function')
+        ? GM_getValue(VAULT_STORE_KEY, '[]')
+        : localStorage.getItem(VAULT_STORE_KEY);
+      const arr = JSON.parse(raw || '[]');
+      return Array.isArray(arr) ? arr.filter((p) => p && (p.user || p.pass)) : [];
+    } catch (e) { return []; }
+  }
+  function saveVaultProfiles() {
+    try {
+      const raw = JSON.stringify(vaultProfiles);
+      if (typeof GM_setValue === 'function') GM_setValue(VAULT_STORE_KEY, raw);
+      else localStorage.setItem(VAULT_STORE_KEY, raw);
+    } catch (e) { toast('Vault: could not save (storage blocked)'); }
+  }
+  function vaultUid() {
+    return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+  function vaultPath(p) {
+    let s = String((p && p.loginPath) || VAULT_DEFAULT_PATH).trim();
+    if (!s) s = VAULT_DEFAULT_PATH;
+    if (s.charAt(0) !== '/') s = '/' + s;
+    s = s.replace(/\/+$/, '');
+    return s.toLowerCase() || '/';
+  }
+  function vaultActiveProfile() {
+    if (!vaultProfiles.length) return null;
+    const byId = vaultProfiles.filter((p) => p.id === cfg.vaultActiveId)[0];
+    return byId || vaultProfiles[0];
+  }
+  function vaultMask(u) {
+    const s = String(u == null ? '' : u);
+    if (s.length <= 4) return s.replace(/.(?=.{0,2})/g, '•');
+    return s.slice(0, 3) + '••••' + s.slice(-2);
+  }
+  function vaultIsAuthed() {
+    try {
+      return !!(localStorage.getItem('studentDetails') || localStorage.getItem('user-detail'));
+    } catch (e) { return false; }
+  }
+  function vaultHere() {
+    return ((location.pathname || '/').replace(/\/+$/, '') || '/').toLowerCase();
+  }
+  function vaultLoginFormVisible() {
+    const pw = document.getElementById('n_password') ||
+      document.querySelector('input[name="n_password"]') ||
+      document.querySelector('input[type="password"]');
+    if (!pw) return false;
+    // register / reset screens carry a confirm box — leave them alone
+    if (document.getElementById('c_password')) return false;
+    const u = document.getElementById('n_user_id') || document.querySelector('input[name="n_user_id"]');
+    return !!u;
+  }
+  function vaultOnTarget(p) {
+    return vaultHere() === vaultPath(p) || vaultLoginFormVisible();
+  }
+
+  /* ---- the actual fill (native setter so React's state follows) ---- */
+  function vaultSetNative(el, value) {
+    try {
+      const proto = (el.tagName === 'TEXTAREA') ? window.HTMLTextAreaElement.prototype
+        : (el.tagName === 'SELECT') ? window.HTMLSelectElement.prototype
+          : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      if (setter) setter.call(el, value); else el.value = value;
+    } catch (e) { try { el.value = value; } catch (e2) { /* ignore */ } }
+    try {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (e) { /* ignore */ }
+    try { el.dispatchEvent(new Event('blur', { bubbles: true })); } catch (e) { /* ignore */ }
+  }
+
+  function vaultFields() {
+    const user = document.getElementById('n_user_id') ||
+      document.querySelector('input[name="n_user_id"]') ||
+      document.querySelector('input[type="tel"]');
+    const pass = document.getElementById('n_password') ||
+      document.querySelector('input[name="n_password"]') ||
+      document.querySelector('input[type="password"]');
+    return { user: user, pass: pass };
+  }
+
+  /**
+   * Type the active account into the login form.
+   * Only ever fills empty (or already-ours) fields, so it never overwrites
+   * something the user started typing.
+   */
+  function vaultFill(p, opts) {
+    opts = opts || {};
+    if (!p) return false;
+    const now = Date.now();
+    if (!opts.force && now - vaultFilledAt < VAULT_FILL_GAP) return false;
+    const f = vaultFields();
+    if (!f.user || !f.pass) return false;
+    if (f.user.value && String(f.user.value) !== String(p.user)) return false;
+    if (f.pass.value && String(f.pass.value) !== String(p.pass)) return false;
+
+    if (String(f.user.value) !== String(p.user)) vaultSetNative(f.user, p.user);
+    if (String(f.pass.value) !== String(p.pass)) vaultSetNative(f.pass, p.pass);
+    vaultFilledAt = now;
+    log('vault: filled', p.label || p.user);
+    if (!opts.quiet) toast('Vault: filled in ' + (p.label || vaultMask(p.user)));
+    try { f.user.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+
+    if (cfg.vaultAutoSubmit) setTimeout(vaultSubmit, 700);
+    return true;
+  }
+
+  function vaultSubmit() {
+    const btn = document.querySelector('.btn-submit-primary');
+    if (!btn) return false;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      toast('Vault: Sign in is locked — finish the security check, then press it');
+      return false;
+    }
+    btn.click();
+    return true;
+  }
+
+  function vaultLoginUrl(p) {
+    return location.origin + vaultPath(p);
+  }
+
+  /** Jump to the login page (or fill right here) with the chosen account. */
+  function vaultGoLogin(p) {
+    p = p || vaultActiveProfile();
+    if (!p) { toast('Vault: add an account first'); openSettings(); return; }
+    cfg.vaultActiveId = p.id;
+    saveCfg();
+    closeVaultPicker();
+    if (vaultOnTarget(p) && document.readyState !== 'loading') {
+      if (vaultFill(p, { force: true })) return;
+    }
+    try { sessionStorage.setItem('ntscVaultOpened', '1'); } catch (e) { /* ignore */ }
+    if (vaultHere() === vaultPath(p)) { vaultFill(p, { force: true }); return; }
+    location.assign(vaultLoginUrl(p));
+  }
+
+  /**
+   * Called from scan() on every tick.
+   *   1. auto-open the login page once per tab when logged out
+   *   2. fill the form the moment it renders
+   */
+  function vaultTick() {
+    if (!cfg.vaultEnabled || !vaultProfiles.length || settingsOpen) return;
+    const p = vaultActiveProfile();
+    if (!p) return;
+
+    if (cfg.vaultAutoOpen && !vaultIsAuthed() && !vaultOnTarget(p)) {
+      let seen = null;
+      try { seen = sessionStorage.getItem('ntscVaultOpened'); } catch (e) { /* ignore */ }
+      if (!seen) {
+        try { sessionStorage.setItem('ntscVaultOpened', '1'); } catch (e) { /* ignore */ }
+        log('vault: opening login page', vaultLoginUrl(p));
+        location.assign(vaultLoginUrl(p));
+        return;
+      }
+    }
+
+    if (cfg.vaultAutoFill && !vaultIsAuthed() && vaultOnTarget(p)) {
+      vaultFill(p, { quiet: true });
+    }
+  }
+
+  /* ---- floating key pill + profile picker ---- */
+  function buildVaultPill() {
+    if (!cfg.vaultEnabled) {
+      if (vaultPillEl && vaultPillEl.parentNode) vaultPillEl.parentNode.removeChild(vaultPillEl);
+      vaultPillEl = null;
+      closeVaultPicker();
+      return;
+    }
+    if (vaultPillEl) return;
+    vaultPillEl = document.createElement('div');
+    vaultPillEl.className = 'ntsc-fr-vault-pill';
+    vaultPillEl.innerHTML = '<span class="ntsc-fr-vault-key">🔑</span><span class="ntsc-fr-vault-label">Vault</span>';
+    vaultPillEl.title = 'Login Vault — pick an account and jump to the login page';
+    vaultPillEl.addEventListener('click', (e) => { e.stopPropagation(); toggleVaultPicker(); });
+    document.body.appendChild(vaultPillEl);
+    syncVaultPill();
+  }
+  function syncVaultPill() {
+    if (!vaultPillEl) return;
+    const p = vaultActiveProfile();
+    const lbl = vaultPillEl.querySelector('.ntsc-fr-vault-label');
+    if (lbl) lbl.textContent = p ? (p.label || vaultMask(p.user)) : 'Vault · empty';
+    vaultPillEl.style.display = (cfg.vaultEnabled && cfg.showBadge) ? '' : 'none';
+  }
+  function closeVaultPicker() {
+    if (vaultPickerEl && vaultPickerEl.parentNode) vaultPickerEl.parentNode.removeChild(vaultPickerEl);
+    vaultPickerEl = null;
+  }
+  function toggleVaultPicker() {
+    if (vaultPickerEl) { closeVaultPicker(); return; }
+    if (!vaultPillEl) return;
+    const active = vaultActiveProfile();
+    const items = vaultProfiles.length
+      ? vaultProfiles.map((p) =>
+        '<button type="button" class="ntsc-fr-vault-item' + (active && p.id === active.id ? ' is-active' : '') +
+        '" data-id="' + esc(p.id) + '"><b>' + esc(p.label || vaultMask(p.user)) + '</b>' +
+        '<span>' + esc(vaultMask(p.user)) + '</span></button>').join('')
+      : '<div class="ntsc-fr-vault-none">No accounts yet.</div>';
+
+    vaultPickerEl = document.createElement('div');
+    vaultPickerEl.className = 'ntsc-fr-vault-picker';
+    vaultPickerEl.innerHTML =
+      '<header>Login Vault <span>plain text · this browser</span></header>' +
+      items +
+      '<footer>' +
+      '<button type="button" data-act="fill">Fill here</button>' +
+      '<button type="button" data-act="settings">Manage…</button>' +
+      '</footer>';
+    document.body.appendChild(vaultPickerEl);
+
+    vaultPickerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const btn = e.target.closest ? e.target.closest('[data-id],[data-act]') : null;
+      if (!btn) return;
+      const act = btn.getAttribute('data-act');
+      if (act === 'settings') { closeVaultPicker(); openSettings(); return; }
+      if (act === 'fill') {
+        const p = vaultActiveProfile();
+        closeVaultPicker();
+        if (!p) { toast('Vault: add an account first'); return; }
+        if (vaultFill(p, { force: true })) return;
+        toast('Vault: no login form on this page');
+        return;
+      }
+      const id = btn.getAttribute('data-id');
+      const prof = vaultProfiles.filter((x) => x.id === id)[0];
+      if (prof) vaultGoLogin(prof);
+    });
+  }
+  document.addEventListener('click', () => { if (vaultPickerEl) closeVaultPicker(); });
+
+  /* ---- settings screen: account manager markup ---- */
+  function vaultRowHTML(p) {
+    const active = vaultActiveProfile();
+    const on = active && p.id === active.id;
+    return '<div class="ntsc-fr-vault-row' + (on ? ' is-active' : '') + '" data-id="' + esc(p.id) + '">' +
+      '<span class="ntsc-fr-vault-dot">' + (on ? '●' : '○') + '</span>' +
+      '<span class="ntsc-fr-vault-who"><b>' + esc(p.label || vaultMask(p.user)) + '</b>' +
+      '<span>' + esc(vaultMask(p.user)) + ' → <code>' + esc(vaultPath(p)) + '</code></span></span>' +
+      '<span class="ntsc-fr-vault-acts">' +
+      '<button type="button" class="ntsc-fr-btn" data-act="use">Use</button>' +
+      '<button type="button" class="ntsc-fr-btn" data-act="open">Open login</button>' +
+      '<button type="button" class="ntsc-fr-btn" data-act="edit">Edit</button>' +
+      '<button type="button" class="ntsc-fr-btn ntsc-fr-danger" data-act="del">Delete</button>' +
+      '</span></div>';
+  }
+
+  function vaultCardHTML() {
+    const rows = vaultProfiles.length
+      ? vaultProfiles.map(vaultRowHTML).join('')
+      : '<div class="ntsc-fr-vault-empty">Nothing saved yet. Add an account below — it is stored in plain text in this browser\'s Tampermonkey storage and never leaves the machine.</div>';
+
+    const editing = vaultEditId ? vaultProfiles.filter((p) => p.id === vaultEditId)[0] : null;
+
+    return '<section class="ntsc-fr-card" data-search="vault login account profile password username autofill fill sign in mobile">' +
+      '<header class="ntsc-fr-card-h"><h3>Login vault · accounts</h3>' +
+      '<p>' + (vaultProfiles.length
+        ? esc(String(vaultProfiles.length)) + ' account' + (vaultProfiles.length > 1 ? 's' : '') + ' saved · active: <b>' +
+ esc(vaultActiveProfile() ? (vaultActiveProfile().label || vaultMask(vaultActiveProfile().user)) : '—') + '</b>'
+        : 'No accounts yet.') +
+      ' <span class="ntsc-fr-warn">Plain text — not encrypted. Turn the vault off to hide it everywhere.</span></p></header>' +
+      '<div class="ntsc-fr-card-b">' +
+      '<div class="ntsc-fr-vault-list" id="nv-list">' + rows + '</div>' +
+      '<div class="ntsc-fr-vault-form" id="nv-form">' +
+      '<div class="ntsc-fr-vault-form-h" id="nv-form-title">Add account</div>' +
+      '<div class="ntsc-fr-vault-fields">' +
+      '<label>Label<input id="nv-label" type="text" placeholder="Main / Dummy / Mom\'s…" spellcheck="false" autocomplete="off" value="' + esc(editing ? (editing.label || '') : '') + '"></label>' +
+      '<label>Mobile number / user id<input id="nv-user" type="text" placeholder="9876543210" spellcheck="false" autocomplete="off" value="' + esc(editing ? (editing.user || '') : '') + '"></label>' +
+      '<label>Password<input id="nv-pass" type="password" placeholder="Password" autocomplete="new-password" spellcheck="false" value="' + esc(editing ? (editing.pass || '') : '') + '"></label>' +
+      '<label>Login path<input id="nv-path" type="text" placeholder="/login" spellcheck="false" autocomplete="off" value="' + esc(editing ? vaultPath(editing) : VAULT_DEFAULT_PATH) + '"></label>' +
+      '</div>' +
+      '<div class="ntsc-fr-vault-form-f">' +
+      '<label class="ntsc-fr-vault-show"><input type="checkbox" id="nv-show"> show password</label>' +
+      '<span class="ntsc-fr-vault-form-btns">' +
+      '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="nv-save">' + (editing ? 'Save changes' : 'Add account') + '</button>' +
+      '<button type="button" class="ntsc-fr-btn" id="nv-cancel" style="' + (editing ? '' : 'display:none') + '">Cancel</button>' +
+      '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="nv-open">Open login &amp; fill</button>' +
+      '</span></div>' +
+      '<div class="ntsc-fr-vault-note">Auto-fill, auto-open and auto-submit are the switches above. The vault only ever runs while <b>Login vault</b> is ON — it is OFF until you say so.</div>' +
+      '</div></div></section>';
+  }
+
+  function wireVault() {
+    if (!settingsEl) return;
+    const list = settingsEl.querySelector('#nv-list');
+    const form = settingsEl.querySelector('#nv-form');
+    if (!list || !form) return;
+
+    const labelEl = settingsEl.querySelector('#nv-label');
+    const userEl = settingsEl.querySelector('#nv-user');
+    const passEl = settingsEl.querySelector('#nv-pass');
+    const pathEl = settingsEl.querySelector('#nv-path');
+    const showEl = settingsEl.querySelector('#nv-show');
+    const saveBtn = settingsEl.querySelector('#nv-save');
+    const cancelBtn = settingsEl.querySelector('#nv-cancel');
+    const openBtn = settingsEl.querySelector('#nv-open');
+    const titleEl = settingsEl.querySelector('#nv-form-title');
+
+    if (showEl) showEl.addEventListener('change', () => {
+      if (passEl) passEl.type = showEl.checked ? 'text' : 'password';
+    });
+
+    if (saveBtn) saveBtn.addEventListener('click', () => {
+      const label = String(labelEl && labelEl.value || '').trim();
+      const user = String(userEl && userEl.value || '').trim();
+      const pass = String(passEl && passEl.value || '');
+      const path = String(pathEl && pathEl.value || '').trim() || VAULT_DEFAULT_PATH;
+      if (!user || !pass) { toast('Vault: user id and password are both required'); return; }
+
+      if (vaultEditId) {
+        const p = vaultProfiles.filter((x) => x.id === vaultEditId)[0];
+        if (p) { p.label = label || p.label; p.user = user; p.pass = pass; p.loginPath = path; }
+        toast('Vault: account updated');
+      } else {
+        const dup = vaultProfiles.filter((x) => x.user === user)[0];
+        if (dup) { dup.label = label || dup.label; dup.user = user; dup.pass = pass; dup.loginPath = path; toast('Vault: existing account updated'); }
+        else {
+          vaultProfiles.push({ id: vaultUid(), label: label || vaultMask(user), user: user, pass: pass, loginPath: path });
+          toast('Vault: account saved');
+        }
+      }
+      vaultEditId = '';
+      saveVaultProfiles();
+      renderSettings();
+      syncVaultPill();
+    });
+
+    if (cancelBtn) cancelBtn.addEventListener('click', () => { vaultEditId = ''; renderSettings(); });
+
+    if (openBtn) openBtn.addEventListener('click', () => {
+      const label = String(labelEl && labelEl.value || '').trim();
+      const user = String(userEl && userEl.value || '').trim();
+      const pass = String(passEl && passEl.value || '');
+      if (user && pass) {
+        // save first so the jump uses exactly what is on screen
+        const existing = vaultProfiles.filter((x) => x.user === user)[0];
+        if (existing) { existing.pass = pass; existing.label = label || existing.label; }
+        else {
+          const np = { id: vaultUid(), label: label || vaultMask(user), user: user, pass: pass, loginPath: String(pathEl && pathEl.value || '').trim() || VAULT_DEFAULT_PATH };
+          vaultProfiles.push(np);
+          cfg.vaultActiveId = np.id;
+        }
+        saveVaultProfiles();
+      }
+      vaultGoLogin();
+    });
+
+    list.addEventListener('click', (e) => {
+      const btn = e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!btn) return;
+      const row = btn.closest('.ntsc-fr-vault-row');
+      const id = row && row.getAttribute('data-id');
+      const p = vaultProfiles.filter((x) => x.id === id)[0];
+      if (!p) return;
+      const act = btn.getAttribute('data-act');
+
+      if (act === 'use') {
+        cfg.vaultActiveId = p.id; saveCfg(); renderSettings(); syncVaultPill();
+        toast('Vault: active account is now ' + (p.label || vaultMask(p.user)));
+      } else if (act === 'open') {
+        vaultGoLogin(p);
+      } else if (act === 'edit') {
+        vaultEditId = p.id; renderSettings();
+        const u = settingsEl && settingsEl.querySelector('#nv-user');
+        if (u) u.focus();
+      } else if (act === 'del') {
+        vaultProfiles = vaultProfiles.filter((x) => x.id !== p.id);
+        if (cfg.vaultActiveId === p.id) cfg.vaultActiveId = (vaultProfiles[0] || {}).id || '';
+        saveCfg(); saveVaultProfiles(); renderSettings(); syncVaultPill();
+        toast('Vault: account deleted');
+      }
+    });
+
+    if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
+  }
+
+  const VERSION = '1.5.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1361,6 +1775,26 @@
     debug: {
       label: 'Debug logs',
       desc: 'Print what the script is doing to the browser console.'
+    },
+
+    vaultEnabled: {
+      label: 'Login vault (master switch)',
+      desc: 'OFF by default. Turns on the whole personal vault: saved accounts, auto-open of the login page and auto-fill. Passwords are stored as plain text in this browser only.'
+    },
+    vaultAutoOpen: {
+      label: 'Auto-open the login page',
+      desc: 'When you are logged out, jump to the login page once per tab and fill it. Stops looping — one attempt per tab.',
+      sub: 'vaultEnabled'
+    },
+    vaultAutoFill: {
+      label: 'Auto-fill my details',
+      desc: 'Types the active account into the login form as soon as it renders. Never overwrites anything you started typing yourself.',
+      sub: 'vaultEnabled'
+    },
+    vaultAutoSubmit: {
+      label: 'Auto-press Sign in',
+      desc: 'Clicks the Sign in button after filling. Usually blocked by the security check — the vault tells you instead of failing silently.',
+      sub: 'vaultEnabled'
     }
   };
 
@@ -1374,6 +1808,11 @@
       title: 'Exam hall',
       hint: 'Forces the Result button and the hidden Leader Board tab. Changes here need a reload.',
       keys: ['autoUnlock', 'forceClick', 'forceLeaderboard']
+    },
+    {
+      title: 'Login vault',
+      hint: 'Personal, OFF until you switch it on. Accounts are saved as plain text in Tampermonkey storage on this machine — there is no encryption, by choice. Manage them in the card below.',
+      keys: ['vaultEnabled', 'vaultAutoOpen', 'vaultAutoFill', 'vaultAutoSubmit']
     },
     {
       title: 'Interface & triggers',
@@ -1414,14 +1853,15 @@
 
     return '' +
       '<div class="ntsc-fr-top">' +
-        '<div class="ntsc-fr-brand"><span class="ntsc-fr-logo">N</span>' +
-          '<div><h2>NTSC Tools</h2><p>Result unlock &amp; pop-up blocker · v' + esc(VERSION) + '</p></div></div>' +
+          '<div class="ntsc-fr-brand"><span class="ntsc-fr-logo">N</span>' +
+          '<div><h2>NTSC Tools</h2><p>Result unlock · pop-up blocker · login vault · v' + esc(VERSION) + '</p></div></div>' +
         '<input id="ntsc-fr-search" class="ntsc-fr-search" type="search" placeholder="Search settings…" autocomplete="off" spellcheck="false">' +
         '<button type="button" class="ntsc-fr-x" id="ntsc-fr-x" aria-label="Close settings">×</button>' +
       '</div>' +
       '<div class="ntsc-fr-scroll"><div class="ntsc-fr-wrap">' +
         '<div class="ntsc-fr-empty-search" id="ntsc-fr-noresult">No setting matches that.</div>' +
         groups +
+        vaultCardHTML() +
         '<section class="ntsc-fr-card" data-search="phrase type open s.ntsc">' +
           '<header class="ntsc-fr-card-h"><h3>Type-to-open phrase</h3>' +
             '<p>Change what you type on the page to summon this screen.</p></header>' +
@@ -1563,12 +2003,15 @@
       if (badgeEl) badgeEl.style.display = cfg.showBadge ? '' : 'none';
       updateBadge();
       try { syncLeaderboardPill(); } catch (e) { /* ignore */ }
-      toast('Settings reset to defaults');
+      try { buildVaultPill(); syncVaultPill(); } catch (e) { /* ignore */ }
+      toast('Settings reset — saved accounts are kept');
     });
 
     statPopupEl = settingsEl.querySelector('#ntsc-fr-st-pop');
     statUnlockEl = settingsEl.querySelector('#ntsc-fr-st-unlock');
     statLbEl = settingsEl.querySelector('#ntsc-fr-st-lb');
+
+    try { wireVault(); } catch (e) { log('vault wiring error', e); }
   }
 
   function fallbackCopy(text, done) {
@@ -1587,8 +2030,10 @@
 
   function onSettingChanged(k) {
     if (k === 'showBadge' && badgeEl) badgeEl.style.display = cfg.showBadge ? '' : 'none';
+    if (k === 'showBadge') { try { syncVaultPill(); } catch (e) { /* ignore */ } }
     if (POPUP_KEYS.has(k)) applyPopupSettings();
     if (k === 'forceLeaderboard') { try { syncLeaderboardPill(); } catch (e) { /* ignore */ } }
+    if (k.indexOf('vault') === 0) { try { buildVaultPill(); syncVaultPill(); } catch (e) { /* ignore */ } }
     updateBadge();
     syncSettingsRows();
 
@@ -1596,6 +2041,10 @@
       toast(k === 'hidePopup'
         ? (cfg.hidePopup ? 'Pop-up blocker: ON' : 'Pop-up blocker: OFF')
         : 'Saved — ' + (cfg[k] ? 'layer ON' : 'layer OFF'));
+    } else if (k === 'vaultEnabled') {
+      toast('Login vault: ' + (cfg.vaultEnabled ? 'ON — autofill armed' : 'OFF — nothing runs'));
+    } else if (k.indexOf('vault') === 0) {
+      toast('Saved — ' + (cfg[k] ? 'ON' : 'OFF'));
     } else if (OPT_DEFS[k] && OPT_DEFS[k].reload) {
       toast('Saved — reload the page to apply');
     }
@@ -1812,6 +2261,50 @@
   .ntsc-fr-how li{margin:5px 0}
   .ntsc-fr-how code,.ntsc-fr-phrase code{background:#f1f5f9;border:1px solid #e2e8f0;border-radius:5px;padding:1px 6px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#0b4f7a}
   .ntsc-fr-empty-search{padding:22px 18px;color:#94a3b8;font-size:13px;text-align:center;display:none}
+
+  /* ---- login vault (1.5.0) ---- */
+  .ntsc-fr-btn.ntsc-fr-primary{background:#007fbe;border-color:#007fbe;color:#fff}
+  .ntsc-fr-btn.ntsc-fr-primary:hover{background:#00689b;border-color:#00689b}
+  .ntsc-fr-vault-pill{position:fixed;right:14px;bottom:56px;z-index:2147483000;display:flex;align-items:center;gap:7px;padding:7px 12px;border-radius:999px;background:#0b4f7a;color:#fff;font:600 12px/1.2 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 6px 20px rgba(11,79,122,.32);cursor:pointer;user-select:none;opacity:.94;transition:transform .15s ease,opacity .15s ease;max-width:190px}
+  .ntsc-fr-vault-pill:hover{opacity:1;transform:translateY(-1px)}
+  .ntsc-fr-vault-key{font-size:12px;line-height:1}
+  .ntsc-fr-vault-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ntsc-fr-vault-picker{position:fixed;right:14px;bottom:98px;z-index:2147483001;width:min(268px,92vw);background:#fff;border:1px solid #e2e8f0;border-radius:13px;box-shadow:0 20px 46px rgba(15,23,42,.30);overflow:hidden;font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;animation:ntsc-fr-fade .14s ease}
+  .ntsc-fr-vault-picker header{display:flex;flex-direction:column;gap:2px;padding:11px 13px;background:#0b4f7a;color:#fff;font-weight:700;font-size:13px}
+  .ntsc-fr-vault-picker header span{font-weight:500;opacity:.78;font-size:10.5px;letter-spacing:.3px;text-transform:uppercase}
+  .ntsc-fr-vault-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:10px 13px;border:0;border-bottom:1px solid #f1f5f9;background:#fff;cursor:pointer;text-align:left;font:13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  .ntsc-fr-vault-item:hover{background:#f8fbff}
+  .ntsc-fr-vault-item.is-active{background:#eff6ff;box-shadow:inset 3px 0 0 #007fbe}
+  .ntsc-fr-vault-item b{color:#0f172a;font-weight:600}
+  .ntsc-fr-vault-item span{color:#64748b;font-size:12px;font-variant-numeric:tabular-nums}
+  .ntsc-fr-vault-none{padding:15px 13px;color:#94a3b8;font-size:12.5px}
+  .ntsc-fr-vault-picker footer{display:flex;gap:8px;padding:10px 13px;background:#f8fbff;border-top:1px solid #eef2f7}
+  .ntsc-fr-vault-picker footer button{flex:1;border:1px solid #cbd5e1;background:#fff;border-radius:8px;padding:6px 8px;font:600 12px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#0b4f7a;cursor:pointer}
+  .ntsc-fr-vault-picker footer button:hover{background:#eff6ff;border-color:#93c5fd}
+  .ntsc-fr-vault-list{display:flex;flex-direction:column}
+  .ntsc-fr-vault-row{display:flex;align-items:center;gap:12px;padding:13px 18px;border-bottom:1px solid #f1f5f9;flex-wrap:wrap}
+  .ntsc-fr-vault-row.is-active{background:#f0f9ff;box-shadow:inset 3px 0 0 #007fbe}
+  .ntsc-fr-vault-dot{flex:0 0 auto;color:#007fbe;font-size:13px;line-height:1}
+  .ntsc-fr-vault-who{min-width:0}
+  .ntsc-fr-vault-who b{display:block;font-size:14px;font-weight:600;color:#0f172a}
+  .ntsc-fr-vault-who span{display:block;font-size:12px;color:#64748b;margin-top:2px}
+  .ntsc-fr-vault-who code{background:#f1f5f9;border:1px solid #e2e8f0;border-radius:5px;padding:0 5px;font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:#0b4f7a}
+  .ntsc-fr-vault-acts{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .ntsc-fr-vault-acts .ntsc-fr-btn{padding:5px 11px;font-size:12px;border-radius:8px}
+  .ntsc-fr-vault-empty{padding:16px 18px;color:#64748b;font-size:12.5px;background:#fcfdff;border-bottom:1px solid #f1f5f9}
+  .ntsc-fr-vault-form{padding:15px 18px 17px;background:#fcfdff}
+  .ntsc-fr-vault-form-h{font-size:11.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#0b4f7a;margin-bottom:11px}
+  .ntsc-fr-vault-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:11px}
+  .ntsc-fr-vault-fields label{font-size:11.5px;font-weight:600;color:#475569}
+  .ntsc-fr-vault-fields input{display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13.5px;background:#fff;color:#0f172a;outline:none;box-sizing:border-box}
+  .ntsc-fr-vault-fields input:focus{border-color:#007fbe;box-shadow:0 0 0 3px rgba(0,127,190,.14)}
+  .ntsc-fr-vault-form-f{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-top:13px}
+  .ntsc-fr-vault-form-btns{display:flex;gap:8px;flex-wrap:wrap}
+  .ntsc-fr-vault-form-btns .ntsc-fr-btn{padding:8px 13px;font-size:12.5px}
+  .ntsc-fr-vault-show{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#475569;cursor:pointer;user-select:none}
+  .ntsc-fr-vault-note{margin-top:13px;font-size:11.5px;color:#94a3b8;line-height:1.5}
+  .ntsc-fr-vault-note b{color:#64748b}
+  .ntsc-fr-warn{display:inline-block;margin-top:7px;font-size:10.5px;font-weight:700;letter-spacing:.3px;color:#b45309;background:#fef3c7;border-radius:6px;padding:2px 7px}
   @media (max-width:620px){
     .ntsc-fr-top{flex-wrap:wrap}
     .ntsc-fr-search{order:3;max-width:none;width:100%;margin-left:0}
@@ -1848,7 +2341,7 @@
     badgeEl = document.createElement('div');
     badgeEl.className = 'ntsc-fr-badge';
     badgeEl.innerHTML = '<span class="ntsc-fr-dot"></span><span class="ntsc-fr-text">NTSC Tools</span>';
-    badgeEl.title = 'NTSC Tools — result unlock + pop-up blocker\nClick to open settings  ·  Alt+N  ·  or type s.ntsc';
+    badgeEl.title = 'NTSC Tools — result unlock + pop-up blocker + login vault\nClick to open settings  ·  Alt+N  ·  or type s.ntsc';
     badgeEl.addEventListener('click', toggleSettings);
     document.body.appendChild(badgeEl);
     badgeEl.style.display = cfg.showBadge ? '' : 'none';
@@ -1881,6 +2374,7 @@
     } catch (e) { log('scan error', e); }
     try { syncLeaderboardPill(); } catch (e) { log('pill error', e); }
     try { sweepPopups(); } catch (e) { log('popup sweep error', e); }
+    try { vaultTick(); } catch (e) { log('vault tick error', e); }
     const counter = document.getElementById('ntsc-fr-count');
     if (counter) counter.textContent = String(forcedCount);
   }
@@ -1932,6 +2426,7 @@
     injectStyle();
     syncPopupStyle();
     buildBadge();
+    try { buildVaultPill(); } catch (e) { log('vault pill error', e); }
     scan();
     startObservers();
     installSettingsTriggers();
@@ -1963,6 +2458,17 @@
     });
     GM_registerMenuCommand('Open settings', () => { openSettings(); });
     GM_registerMenuCommand('Re-scan now', () => { scan(); toast('Re-scanned'); });
+    GM_registerMenuCommand('Vault: open login & fill', () => {
+      if (!cfg.vaultEnabled) { toast('Vault is OFF — switch it on in settings'); openSettings(); return; }
+      vaultGoLogin();
+    });
+    GM_registerMenuCommand('Vault: manage accounts', () => { openSettings(); });
+    GM_registerMenuCommand('Toggle login vault', () => {
+      cfg.vaultEnabled = !cfg.vaultEnabled; saveCfg();
+      try { buildVaultPill(); syncVaultPill(); } catch (e) { /* ignore */ }
+      updateBadge();
+      toast('Login vault: ' + (cfg.vaultEnabled ? 'ON' : 'OFF'));
+    });
   }
 
   /* ---- start ---------------------------------------------------------- */
