@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.9.0
+// @version      1.10.0
 // @description  NTSC result unlock, leaderboard by exam ID and combined batch leaderboard reports, home pop-up blocker, and optional login vault. Open tools from the badge, Alt+N, s.ntsc, or /#ntsc-settings.
 // @author       arena
 // @license      MIT
@@ -1719,7 +1719,7 @@
     if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
   }
 
-  const VERSION = '1.9.0';
+  const VERSION = '1.10.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1855,7 +1855,7 @@
       '<div class="ntsc-fr-lb-divider"></div>' +
       '<label>Combine leaderboards <span>Enter 2–4 IDs, separated by commas or new lines.</span><textarea id="ntsc-fr-lb-ids" rows="3" placeholder="ID for batch A&#10;ID for batch B&#10;ID for batch C&#10;ID for batch S"></textarea></label>' +
       '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-lb-combine">Fetch &amp; combine</button>' +
-      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S rank system is detected from response metadata or rank patterns; True Rank keeps each source rank as its base and adds known higher-scoring students from the other system through the last S rank returned.</p>' +
+      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S rank system is detected as the rank-pattern outlier; True Rank keeps each source rank as its base and adds known higher-scoring students from the other system through the last S rank returned.</p>' +
       '</div></section>';
   }
 
@@ -1874,29 +1874,13 @@
       throw new Error((payload && payload.message) || ('No leaderboard data returned for ID ' + id));
     }
     lbRemember(id, 'ok');
-    return { rows: rows, metadata: payload.data };
+    return rows;
   }
 
   function numberValue(v) {
     if (v == null || v === '') return null;
     const n = Number(String(v).replace(/,/g, '').replace(/%$/, ''));
     return Number.isFinite(n) ? n : null;
-  }
-
-  function isSBatchLabel(value) {
-    return typeof value === 'string' && /(^|[^a-z0-9])s([^a-z0-9]|$)/i.test(value.trim());
-  }
-
-  function hasSBatchMetadata(value, depth, inBatchField) {
-    if (value == null || depth > 6) return false;
-    if (inBatchField && isSBatchLabel(value)) return true;
-    if (Array.isArray(value)) return value.some((item) => hasSBatchMetadata(item, depth + 1, inBatchField));
-    if (typeof value !== 'object') return false;
-    return Object.keys(value).some((key) => {
-      const child = value[key];
-      const batchContext = inBatchField || /batch|shift|slot|group/i.test(key);
-      return hasSBatchMetadata(child, depth + 1, batchContext);
-    });
   }
 
   function rankOrderAgreement(rowsA, rowsB) {
@@ -1917,11 +1901,52 @@
     return { agreements: agreements, comparisons: comparisons };
   }
 
+  function rankSystemConflicts(groups, excludedIndex) {
+    const rankScores = new Map();
+    groups.forEach((group, index) => {
+      if (index === excludedIndex) return;
+      group.rows.forEach((row) => {
+        const rank = numberValue(row && (row.ranks != null ? row.ranks : row.rank));
+        const score = numberValue(row && row.totalMarks);
+        if (rank == null || score == null) return;
+        if (!rankScores.has(rank)) rankScores.set(rank, []);
+        rankScores.get(rank).push(score);
+      });
+    });
+
+    let comparisons = 0;
+    let conflicts = 0;
+    rankScores.forEach((scores) => {
+      for (let i = 0; i < scores.length; i++) {
+        for (let j = i + 1; j < scores.length; j++) {
+          comparisons++;
+          if (scores[i] !== scores[j]) conflicts++;
+        }
+      }
+    });
+    return { comparisons: comparisons, conflicts: conflicts, rate: comparisons ? conflicts / comparisons : 0 };
+  }
+
   function inferSGroupFromRanks(groups) {
-    // ABC ranks share one ordering, while S ranks restart within their own
-    // leaderboard. If the API omits batch labels, the S source is the clear
-    // outlier in cross-board score/rank ordering.
+    // The ABC rank system is shared: the three matching boards should have
+    // few same-rank/different-score collisions. Excluding S leaves that
+    // coherent trio; excluding an ABC board leaves the reset S ranks behind.
     if (groups.length !== 4) return null;
+    const collisionScores = groups.map((group, index) => ({
+      group: group,
+      index: index,
+      stats: rankSystemConflicts(groups, index)
+    })).sort((a, b) => a.stats.rate - b.stats.rate || a.stats.conflicts - b.stats.conflicts);
+    const cleanTrio = collisionScores[0];
+    const nextTrio = collisionScores[1];
+    if (nextTrio.stats.conflicts >= 2 &&
+        nextTrio.stats.rate - cleanTrio.stats.rate >= 0.12) {
+      cleanTrio.group.sDetection = 'rank-pattern';
+      return cleanTrio.group;
+    }
+
+    // Fallback: compare cross-board score/rank ordering when rank values don't
+    // overlap enough to yield a clear collision signature.
     const consistency = groups.map((group, i) => {
       let agreements = 0;
       let comparisons = 0;
@@ -1935,7 +1960,7 @@
     }).sort((a, b) => a.rate - b.rate);
     const outlier = consistency[0];
     const next = consistency[1];
-    if (outlier.comparisons >= 4 && next.rate >= 0.65 && next.rate - outlier.rate >= 0.15) {
+    if (outlier.comparisons >= 4 && next.rate >= 0.65 && next.rate - outlier.rate >= 0.04) {
       outlier.group.sDetection = 'rank-pattern';
       return outlier.group;
     }
@@ -1943,21 +1968,11 @@
   }
 
   function combineLeaderboardRows(groups) {
-    // Detect S by explicit batch metadata first; fall back to the distinct
-    // rank reset when A/B/C already share a combined rank ordering.
-    groups.forEach((group) => {
-      group.isSBatch = hasSBatchMetadata(group.metadata, 0) ||
-        group.rows.some((row) => hasSBatchMetadata(row, 0));
-      if (group.isSBatch) group.sDetection = 'metadata';
-    });
-    let sGroups = groups.filter((group) => group.isSBatch);
-    if (!sGroups.length) {
-      const inferred = inferSGroupFromRanks(groups);
-      if (inferred) {
-        inferred.isSBatch = true;
-        sGroups = [inferred];
-      }
-    }
+    // Batch labels are not returned by this API. Detect the single independent
+    // rank system as the outlier against the shared ABC score/rank ordering.
+    const inferred = inferSGroupFromRanks(groups);
+    const sGroups = inferred ? [inferred] : [];
+    if (inferred) inferred.isSBatch = true;
     const singleSGroup = sGroups.length === 1 ? sGroups[0] : null;
     let sLastKnownRank = null;
     if (singleSGroup) {
@@ -2016,7 +2031,7 @@
       item.trueRank = item.localRankNumber + otherBatchAhead;
     });
     ranked.sBatchCount = sGroups.length;
-    ranked.sDetection = sGroups.length === 1 ? sGroups[0].sDetection || 'metadata' : '';
+    ranked.sDetection = sGroups.length === 1 ? 'rank-pattern' : '';
     return ranked;
   }
 
@@ -2116,9 +2131,9 @@
     if (!id) { toast('Enter a leaderboard ID first'); return; }
     modalLoading('Fetching leaderboard ID ' + id + '…');
     try {
-      const result = await fetchLeaderboardRows(id);
+      const rows = await fetchLeaderboardRows(id);
       syncAnalysisIdNote();
-      renderLeaderboard(result.rows, LAST_ANALYSIS.subjects, id);
+      renderLeaderboard(rows, LAST_ANALYSIS.subjects, id);
     } catch (e) { modalMessage('Leaderboard unavailable', e.message || 'Could not fetch this leaderboard.'); }
   }
 
@@ -2127,17 +2142,14 @@
     if (ids.length < 2 || ids.length > 4) { toast('Enter between 2 and 4 different leaderboard IDs'); return; }
     modalLoading('Fetching ' + ids.length + ' leaderboards…');
     try {
-      const results = await Promise.all(ids.map(async (id) => {
-        const result = await fetchLeaderboardRows(id);
-        return { id: id, rows: result.rows, metadata: result.metadata };
-      }));
+      const results = await Promise.all(ids.map(async (id) => ({ id: id, rows: await fetchLeaderboardRows(id) })));
       const rows = combineLeaderboardRows(results);
       const hasOneSBatch = results.filter((group) => group.isSBatch).length === 1;
       const body = rows.map((item) => '<tr><td><b>' + esc(item.trueRank) + '</b></td><td class="ntsc-fr-lb-name">' + esc(item.name) +
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       const rankNote = hasOneSBatch
         ? 'A/B/C ranks are already combined by the site; S ranks are local. Each True Rank uses its source rank as the base, then adds known higher-scoring students from the other group. Adjustments are shown only through the largest S rank returned; later ABC rank positions show —.'
-        : 'The separate rank system could not be identified from response metadata or rank patterns, so no ranks were adjusted. True Rank shows source-reported ranks rather than guessing.';
+        : 'The rank ordering did not have one clear outlier, so no cross-system adjustment was made. True Rank shows source-reported ranks rather than guessing.';
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
         '<div class="ntsc-fr-note">' + esc(rankNote) + ' Board Rank stays as reported by each board.</div>');
