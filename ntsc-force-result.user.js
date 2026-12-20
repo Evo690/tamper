@@ -1969,10 +1969,7 @@
   }
 
   function downloadCombinedReport(rows) {
-    const hasOneSBatch = rows.sBatchCount === 1;
-    const rankNote = hasOneSBatch
-      ? 'Source ranks are the base, shifted by higher-scoring rows from the other group through the last S rank.'
-      : 'S not detected; source ranks shown without cross-batch adjustment.';
+    const rankNote = 'True Rank uses reported ranks plus known higher-scoring entries; unverified ranks are shown as -.';
     const Pdf = (typeof jspdf !== 'undefined' && jspdf.jsPDF) ||
       (typeof jsPDF !== 'undefined' && jsPDF);
     if (!Pdf) { toast('PDF generator did not load — reload the page and try again'); return; }
@@ -2042,7 +2039,7 @@
       doc.setFont('helvetica', index === 0 ? 'bold' : 'normal');
       doc.setFontSize(9);
       doc.setTextColor(88, 199, 244);
-      doc.text(String(item.trueRank == null ? '-' : item.trueRank), columns[0].x + 3, y + 5.4);
+      doc.text(String(item.trueRank == null || item.trueRank === '—' ? '-' : item.trueRank), columns[0].x + 3, y + 5.4);
       doc.setTextColor(220, 230, 242);
       doc.text(fitText(item.name, columns[1].width - 5), columns[1].x + 2, y + 5.4);
       doc.text(fitText(item.total == null ? '-' : item.total, columns[2].width - 4), columns[2].x + 2, y + 5.4);
