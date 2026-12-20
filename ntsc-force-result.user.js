@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTSC Exam Hall — Force Result Unlock
 // @namespace    https://ntsc.narayanatalent.com/
-// @version      1.7.0
+// @version      1.8.0
 // @description  NTSC result unlock, leaderboard by exam ID and combined batch leaderboard reports, home pop-up blocker, and optional login vault. Open tools from the badge, Alt+N, s.ntsc, or /#ntsc-settings.
 // @author       arena
 // @license      MIT
@@ -1719,7 +1719,7 @@
     if (titleEl) titleEl.textContent = vaultEditId ? 'Edit account' : 'Add account';
   }
 
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const SETTINGS_HASH = '#ntsc-settings';
   const DEFAULT_PHRASE = 's.ntsc';
 
@@ -1855,7 +1855,7 @@
       '<div class="ntsc-fr-lb-divider"></div>' +
       '<label>Combine leaderboards <span>Enter 2–4 IDs, separated by commas or new lines.</span><textarea id="ntsc-fr-lb-ids" rows="3" placeholder="ID for batch A&#10;ID for batch B&#10;ID for batch C&#10;ID for batch S"></textarea></label>' +
       '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-lb-combine">Fetch &amp; combine</button>' +
-      '<p class="ntsc-fr-lb-help">Board Rank keeps the rank reported by each source leaderboard. True Rank recalculates placement across every unique student in the combined set, including isolated batches such as S.</p>' +
+      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata; both rank systems are offset against higher-scoring rows from the other system only in the score range covered by every fetched board.</p>' +
       '</div></section>';
   }
 
@@ -1874,7 +1874,7 @@
       throw new Error((payload && payload.message) || ('No leaderboard data returned for ID ' + id));
     }
     lbRemember(id, 'ok');
-    return rows;
+    return { rows: rows, metadata: payload.data };
   }
 
   function numberValue(v) {
@@ -1883,7 +1883,42 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  function isSBatchLabel(value) {
+    return typeof value === 'string' && /(^|[^a-z0-9])s([^a-z0-9]|$)/i.test(value.trim());
+  }
+
+  function hasSBatchMetadata(value, depth, inBatchField) {
+    if (value == null || depth > 6) return false;
+    if (inBatchField && isSBatchLabel(value)) return true;
+    if (Array.isArray(value)) return value.some((item) => hasSBatchMetadata(item, depth + 1, inBatchField));
+    if (typeof value !== 'object') return false;
+    return Object.keys(value).some((key) => {
+      const child = value[key];
+      const batchContext = inBatchField || /batch|shift|slot|group/i.test(key);
+      return hasSBatchMetadata(child, depth + 1, batchContext);
+    });
+  }
+
   function combineLeaderboardRows(groups) {
+    // Detect the independent S ranking from batch metadata in the API payload
+    // or leaderboard rows. ABC ranks are already combined by the site.
+    groups.forEach((group) => {
+      group.isSBatch = hasSBatchMetadata(group.metadata, 0) ||
+        group.rows.some((row) => hasSBatchMetadata(row, 0));
+    });
+    const sGroups = groups.filter((group) => group.isSBatch);
+    const singleSGroup = sGroups.length === 1 ? sGroups[0] : null;
+
+    // S can only be adjusted where every fetched board has coverage for that
+    // score. Below this shared boundary an unreturned student could change it.
+    const coverageFloors = groups.map((group) => {
+      const scores = group.rows.map((row) => numberValue(row && row.totalMarks)).filter((v) => v != null);
+      return scores.length ? Math.min.apply(null, scores) : null;
+    });
+    const verifiedScoreFloor = coverageFloors.length && coverageFloors.every((v) => v != null)
+      ? Math.max.apply(null, coverageFloors)
+      : null;
+
     const byStudent = new Map();
     groups.forEach((group) => {
       group.rows.forEach((raw, index) => {
@@ -1892,20 +1927,19 @@
         const name = String(row.studentName || row.name || ('Student ' + (index + 1))).trim();
         const key = examId ? 'exam:' + examId : 'name:' + norm(name) + '|score:' + String(row.totalMarks);
         const prior = byStudent.get(key);
+        const rawRank = row.ranks != null ? row.ranks : row.rank;
         const item = {
           row: row,
           name: name,
           examId: examId,
           total: numberValue(row.totalMarks),
-          boardRank: row.ranks != null ? row.ranks : (row.rank != null ? row.rank : '—')
+          boardRank: rawRank != null ? rawRank : '—',
+          localRankNumber: numberValue(rawRank),
+          isSBatch: !!group.isSBatch
         };
         if (!prior) byStudent.set(key, item);
-        else {
-          // Duplicate appearances resolve to the strongest score without
-          // duplicating the student's placement.
-          if (item.total != null && (prior.total == null || item.total > prior.total)) {
-            byStudent.set(key, item);
-          }
+        else if (item.total != null && (prior.total == null || item.total > prior.total)) {
+          byStudent.set(key, item);
         }
       });
     });
@@ -1917,22 +1951,33 @@
       if (b.total == null) return -1;
       return b.total - a.total || a.name.localeCompare(b.name);
     });
-    let rank = 0;
-    let previous = null;
     ranked.forEach((item) => {
-      if (item.total == null) item.trueRank = '—';
-      else {
-        // Dense ranking: tied marks share a rank, and the next score gets
-        // the next consecutive rank (no gaps like 62, 64, 65).
-        if (previous === null || item.total !== previous) rank++;
-        item.trueRank = rank;
-        previous = item.total;
+      if (singleSGroup === null) {
+        // Without one confidently identified S leaderboard, don't manufacture
+        // a cross-system adjustment: keep the source-reported rank.
+        item.trueRank = item.boardRank;
+        return;
       }
+      if (item.localRankNumber == null || item.total == null ||
+          verifiedScoreFloor == null || item.total < verifiedScoreFloor) {
+        item.trueRank = '—';
+        return;
+      }
+      // ABC already share a combined rank; S ranks are local. Shift each side
+      // only by higher-scoring fetched candidates from the other rank system.
+      const otherBatchAhead = rows.filter((other) => other.isSBatch !== item.isSBatch &&
+        other.total != null && other.total > item.total).length;
+      item.trueRank = item.localRankNumber + otherBatchAhead;
     });
+    ranked.sBatchCount = sGroups.length;
     return ranked;
   }
 
   function downloadCombinedReport(rows) {
+    const hasOneSBatch = rows.sBatchCount === 1;
+    const rankNote = hasOneSBatch
+      ? 'ABC/S ranks are adjusted against the other group only within shared score coverage; below it, —.'
+      : 'S not detected; source ranks shown without cross-batch adjustment.';
     const Pdf = (typeof jspdf !== 'undefined' && jspdf.jsPDF) ||
       (typeof jsPDF !== 'undefined' && jsPDF);
     if (!Pdf) { toast('PDF generator did not load — reload the page and try again'); return; }
@@ -2016,7 +2061,7 @@
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
       doc.setTextColor(148, 174, 195);
-      doc.text('True Rank uses fetched numeric marks only; tied marks share a consecutive rank, and unscored rows are unranked. Board Rank is unchanged.', margin, pageHeight - 7);
+      doc.text(fitText(rankNote, pageWidth - margin * 2 - 24), margin, pageHeight - 7);
       doc.text(pageNumber + ' / ' + pageCount, pageWidth - margin, pageHeight - 7, { align: 'right' });
     }
     doc.save('combined-leaderboard.pdf');
@@ -2027,9 +2072,9 @@
     if (!id) { toast('Enter a leaderboard ID first'); return; }
     modalLoading('Fetching leaderboard ID ' + id + '…');
     try {
-      const rows = await fetchLeaderboardRows(id);
+      const result = await fetchLeaderboardRows(id);
       syncAnalysisIdNote();
-      renderLeaderboard(rows, LAST_ANALYSIS.subjects, id);
+      renderLeaderboard(result.rows, LAST_ANALYSIS.subjects, id);
     } catch (e) { modalMessage('Leaderboard unavailable', e.message || 'Could not fetch this leaderboard.'); }
   }
 
@@ -2038,13 +2083,20 @@
     if (ids.length < 2 || ids.length > 4) { toast('Enter between 2 and 4 different leaderboard IDs'); return; }
     modalLoading('Fetching ' + ids.length + ' leaderboards…');
     try {
-      const results = await Promise.all(ids.map(async (id) => ({ id: id, rows: await fetchLeaderboardRows(id) })));
+      const results = await Promise.all(ids.map(async (id) => {
+        const result = await fetchLeaderboardRows(id);
+        return { id: id, rows: result.rows, metadata: result.metadata };
+      }));
       const rows = combineLeaderboardRows(results);
+      const hasOneSBatch = results.filter((group) => group.isSBatch).length === 1;
       const body = rows.map((item) => '<tr><td><b>' + esc(item.trueRank) + '</b></td><td class="ntsc-fr-lb-name">' + esc(item.name) +
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
+      const rankNote = hasOneSBatch
+        ? 'A/B/C ranks are already combined by the site; S ranks are local. In the common score-coverage range, each is offset by higher-scoring fetched rows from the other rank system. Outside that range, rows show — because omitted students could change their placement.'
+        : 'The S batch could not be identified from the returned batch metadata, so no ranks were adjusted. True Rank shows the source-reported rank; confirm the API response contains batch/shift labels to enable S adjustment.';
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
-        '<div class="ntsc-fr-note">True Rank uses available numeric marks from the fetched rows, including isolated batches such as S. Tied marks share a consecutive dense rank (no gaps); rows without a comparable score show —. Board Rank preserves the original source rank.</div>');
+        '<div class="ntsc-fr-note">' + esc(rankNote) + ' Board Rank stays as reported by each board.</div>');
       const downloadBtn = modalEl.querySelector('#ntsc-fr-download-combined');
       if (downloadBtn) downloadBtn.addEventListener('click', () => downloadCombinedReport(rows));
     } catch (e) { modalMessage('Combined leaderboard unavailable', e.message || 'One or more leaderboard IDs could not be fetched.'); }
