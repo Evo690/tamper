@@ -1855,7 +1855,7 @@
       '<div class="ntsc-fr-lb-divider"></div>' +
       '<label>Combine leaderboards <span>Enter 2–4 IDs, separated by commas or new lines.</span><textarea id="ntsc-fr-lb-ids" rows="3" placeholder="ID for batch A&#10;ID for batch B&#10;ID for batch C&#10;ID for batch S"></textarea></label>' +
       '<button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-lb-combine">Fetch &amp; combine</button>' +
-      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata; both rank systems are offset against higher-scoring rows from the other system only in the score range covered by every fetched board.</p>' +
+      '<p class="ntsc-fr-lb-help">A/B/C ranks are already combined by the site. The separate S batch is detected from response metadata and adjusted through its last returned rank; rows below that S score cutoff remain unranked rather than guessed.</p>' +
       '</div></section>';
   }
 
@@ -1908,16 +1908,19 @@
     });
     const sGroups = groups.filter((group) => group.isSBatch);
     const singleSGroup = sGroups.length === 1 ? sGroups[0] : null;
-
-    // S can only be adjusted where every fetched board has coverage for that
-    // score. Below this shared boundary an unreturned student could change it.
-    const coverageFloors = groups.map((group) => {
-      const scores = group.rows.map((row) => numberValue(row && row.totalMarks)).filter((v) => v != null);
-      return scores.length ? Math.min.apply(null, scores) : null;
-    });
-    const verifiedScoreFloor = coverageFloors.length && coverageFloors.every((v) => v != null)
-      ? Math.max.apply(null, coverageFloors)
-      : null;
+    let sLastKnownRank = null;
+    let sCoverageScore = null;
+    if (singleSGroup) {
+      const sRanks = singleSGroup.rows.map((row) => numberValue(row && (row.ranks != null ? row.ranks : row.rank)))
+        .filter((rank) => rank != null);
+      if (sRanks.length) {
+        sLastKnownRank = Math.max.apply(null, sRanks);
+        const lastRows = singleSGroup.rows.filter((row) =>
+          numberValue(row && (row.ranks != null ? row.ranks : row.rank)) === sLastKnownRank);
+        const boundaryScores = lastRows.map((row) => numberValue(row && row.totalMarks)).filter((score) => score != null);
+        if (boundaryScores.length) sCoverageScore = Math.min.apply(null, boundaryScores);
+      }
+    }
 
     const byStudent = new Map();
     groups.forEach((group) => {
@@ -1952,14 +1955,13 @@
       return b.total - a.total || a.name.localeCompare(b.name);
     });
     ranked.forEach((item) => {
-      if (singleSGroup === null) {
-        // Without one confidently identified S leaderboard, don't manufacture
-        // a cross-system adjustment: keep the source-reported rank.
+      if (sGroups.length === 0) {
+        // If no S source is present, the site's ABC combined ranks are final.
         item.trueRank = item.boardRank;
         return;
       }
-      if (item.localRankNumber == null || item.total == null ||
-          verifiedScoreFloor == null || item.total < verifiedScoreFloor) {
+      if (singleSGroup === null || item.localRankNumber == null || item.total == null ||
+          sLastKnownRank == null || sCoverageScore == null || item.total < sCoverageScore) {
         item.trueRank = '—';
         return;
       }
@@ -1976,7 +1978,7 @@
   function downloadCombinedReport(rows) {
     const hasOneSBatch = rows.sBatchCount === 1;
     const rankNote = hasOneSBatch
-      ? 'ABC/S ranks are adjusted against the other group only within shared score coverage; below it, —.'
+      ? 'ABC/S ranks are adjusted through S last known rank; below its score cutoff, —.'
       : 'S not detected; source ranks shown without cross-batch adjustment.';
     const Pdf = (typeof jspdf !== 'undefined' && jspdf.jsPDF) ||
       (typeof jsPDF !== 'undefined' && jsPDF);
@@ -2092,7 +2094,7 @@
       const body = rows.map((item) => '<tr><td><b>' + esc(item.trueRank) + '</b></td><td class="ntsc-fr-lb-name">' + esc(item.name) +
         '</td><td><b>' + esc(item.total == null ? '—' : item.total) + '</b></td><td>' + esc(item.boardRank) + '</td></tr>').join('');
       const rankNote = hasOneSBatch
-        ? 'A/B/C ranks are already combined by the site; S ranks are local. In the common score-coverage range, each is offset by higher-scoring fetched rows from the other rank system. Outside that range, rows show — because omitted students could change their placement.'
+        ? 'A/B/C ranks are already combined by the site; S ranks are local. Through the last S rank returned, each is offset by higher-scoring rows from the other rank system. Rows below the last known S score show — because later S students could change their placement.'
         : 'The S batch could not be identified from the returned batch metadata, so no ranks were adjusted. True Rank shows the source-reported rank; confirm the API response contains batch/shift labels to enable S adjustment.';
       modalSet('Combined leaderboard', '<div class="ntsc-fr-lb-wrap"><table class="ntsc-fr-table ntsc-fr-lb"><thead><tr><th>True Rank</th><th>Student</th><th>Total Marks</th><th>Board Rank</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
         '<div class="ntsc-fr-lb-actions"><button type="button" class="ntsc-fr-btn ntsc-fr-primary" id="ntsc-fr-download-combined">Download PDF</button></div>' +
